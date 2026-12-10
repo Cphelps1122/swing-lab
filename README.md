@@ -16,6 +16,12 @@ Softball and baseball hitting and pitching metrics from phone video. Coaches see
 - Players open the site, tap **Create account** with that same email, and see only their clips.
 - **Team → Bring over old library records** copies the 7 test records from the Claude version (numbers only).
 
+## Best filming setup
+Side view (first- or third-base side, square to the plate), camera on a tripod, 4K at 60 fps (the DJI). Copy the original file off the camera, not a shared or exported copy: those come out at 720p and lose the detail the numbers need.
+
+## Replay player
+Every swing and pitch opens in the replay player: play/pause, speeds 0.1×–2× of real time, one frame back/forward, rewind (plays backwards), fast forward, ±0.25 s, a scrubber with markers, jump to Pitch / Swing start / Contact (Release / Catch for pitches), and Loop the swing. Keys on a laptop: Space, ← →, Shift + ← →, J K L, [ ], C. Swings saved before this player keep working, with speeds measured against the video instead of real time and no markers.
+
 ## Tests (after any change)
 - `node tests/filecheck.js`
 - `python3 tests/ui/smoke.py <path to this folder>` (sign-in gate and home screen with Firebase stubbed)

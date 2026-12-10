@@ -7,6 +7,7 @@
 <script src="https://www.gstatic.com/firebasejs/10.14.1/firebase-storage-compat.js"></script>
 <script src="js/store.js"></script>
 <script src="js/physics.js"></script>
+<script src="js/replay.js"></script>
 <meta name="claude:viewport-fit-sides" content="cover">
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@500&family=IBM+Plex+Sans:wght@400;500;600&family=Saira+Condensed:wght@600;700&display=swap">
@@ -1006,9 +1007,7 @@ function sprayEditor(state,onChange){
 async function openDetail(s){
   const body=$("#detBody"); body.replaceChildren();
   $("#detTitle").textContent = s.batter || "Swing";
-  const v=el("video","player"); v.controls=true; v.playsInline=true; v.preload="metadata";
-  if (s.videoId) v.src=SL_BLOB+s.videoId; if (s.posterId) v.poster=SL_BLOB+s.posterId;
-  v.addEventListener("error",()=>{ const m=el("div","msg","This video isn't available in this view."); v.replaceWith(m); });
+  const v= s.videoId? SLReplay.create(SL_BLOB+s.videoId,{play:s.play||null, poster:s.posterId? SL_BLOB+s.posterId : ""}) : el("div","msg","This video isn't available in this view.");
   const meta=el("div","note", [fmtDate(s.createdAt), sessTitle(sessById(s.sessionId)), s.note, s.outcome, s.source==="laptop"?"Laptop analysis":"Phone analysis"].filter(Boolean).join(" · "));
   body.append(v, statsBlock(s), meta);
   if (s.flags && s.flags.length) body.append(el("div","msg",s.flags.join(" ")));
@@ -1673,6 +1672,19 @@ function drawTag(g,text,W,H){ const U=H/720; g.save(); g.font=`700 ${16*U}px "IB
 
 /* ================================================================== RENDER */
 function pickMime(){ const c=["video/mp4;codecs=avc1.42E01F","video/mp4;codecs=avc1","video/mp4","video/webm;codecs=vp9","video/webm;codecs=vp8","video/webm"]; for(const m of c){ try{ if(window.MediaRecorder&&MediaRecorder.isTypeSupported(m)) return m; }catch{} } return ""; }
+/* replay-player timing: fit recording time against clip time, then place the markers and the loop in recording seconds */
+function playMeta(tmap,k,fdt,dur,holdAt,marks,loop){
+  if(!tmap||tmap.length<4) return null;
+  const n=tmap.length, mt=tmap.reduce((a,p)=>a+p[0],0)/n, mv=tmap.reduce((a,p)=>a+p[1],0)/n;
+  let sxy=0,sxx=0; for(const [t,w] of tmap){ sxy+=(t-mt)*(w-mv); sxx+=(t-mt)**2; }
+  const s=sxx>0? sxy/sxx : 1, at=(t)=>{ // nearest painted frames, linear between them; the fit outside them
+    if(t<=tmap[0][0]) return Math.max(0,mv+s*(t-mt)); if(t>=tmap[n-1][0]) return Math.min(holdAt,mv+s*(t-mt));
+    let i=1; while(i<n-1 && tmap[i][0]<t) i++; const [a,wa]=tmap[i-1],[b,wb]=tmap[i]; return wa+(wb-wa)*((t-a)/((b-a)||1)); };
+  const r3=(x)=>Math.round(x*1000)/1000;
+  const mk=marks.filter(Boolean).map(m=>({t:r3(at(m.t)),label:m.label,kind:m.kind}));
+  mk.push({t:r3(holdAt+0.05),label:"Full path",kind:"full"});
+  return {real:r3(s*k), step:r3(s*fdt), dur:r3(dur), marks:mk, loop:loop? [r3(at(loop[0])),r3(Math.min(at(loop[1]),holdAt))] : null};
+}
 async function renderVideo(A,vw,vh,PW){
   const land = vw>=vh; const OW= land?1280:720, OH= land?Math.round(1280*vh/vw):Math.round(720*vh/vw);
   const cv=document.createElement("canvas"); cv.width=OW; cv.height=OH; const g=cv.getContext("2d"); const sc=OW/PW;
@@ -1694,28 +1706,28 @@ async function renderVideo(A,vw,vh,PW){
       g.beginPath(); g.rect(x,y,iw,ih); g.clip(); g.drawImage(vid,c.sx,c.sy,c.cw,c.ch,x,y,iw,ih); g.translate(x,y);
       drawOverlay(g,A,t,final,iw,ih,iw/(c.cw/sN),{ox:c.sx/sN,oy:c.sy/sN,batOnly:true,U:OH/720*1.3}); g.restore();
       const U=OH/720; g.save(); g.font=`600 ${12*U}px "IBM Plex Sans",sans-serif`; g.fillStyle="rgba(8,12,20,.8)"; roundRect(g,x+8*U,y+8*U,g.measureText("SWING ZOOM").width+16*U,22*U,5*U); g.fill(); g.fillStyle="#fff"; g.fillText("SWING ZOOM",x+16*U,y+23*U); g.restore(); };
-  const paint=(t,final)=>{ g.drawImage(vid,0,0,OW,OH); drawOverlay(g,A,t,final,OW,OH,sc); if(inset && (final || t>=A.bat.t0-0.1*A.k)) paintInset(t,final); drawPanel(g,A,OW,OH, final?1:Math.max(0,Math.min(1,(t-A.tc)/(0.1*A.k))), final); drawLegend(g,A,OW,OH); drawTag(g, final?"FULL SWING + BALL PATH":(A.k>=2||rate<1?`SLOW MOTION · 1/${Math.round(A.k/rate)} SPEED`:"REAL SPEED"),OW,OH); pg.drawImage(cv,0,0,prev.width,prev.height); };
+  const paint=(t,final)=>{ g.drawImage(vid,0,0,OW,OH); drawOverlay(g,A,t,final,OW,OH,sc); if(inset && (final || t>=A.bat.t0-0.1*A.k)) paintInset(t,final); drawPanel(g,A,OW,OH, final?1:Math.max(0,Math.min(1,(t-A.tc)/(0.1*A.k))), final); drawLegend(g,A,OW,OH); drawTag(g, final?"FULL SWING + BALL PATH":"BALL + BAT TRACKING",OW,OH); pg.drawImage(cv,0,0,prev.width,prev.height); };
   await seekTo(t0); paint(t0,false);
-  rec.start(250);
-  const onF=(t)=>{ curT=t; paint(t,false); prog(0.75+0.18*(t-t0)/(t1-t0),"Drawing the overlay video…"); };
-  // play up to contact, freeze on the frame where bat meets ball, then play on
+  rec.start(250); const recStart=performance.now(); const tmap=[];   // clip time -> seconds into the recording, for the replay player
   const fdt=A.fdt||1/30, tcF=Math.max(t0,Math.round(A.tc/fdt)*fdt);
-  if(tcF>t0+fdt && tcF<t1-fdt){
-    await playFrames(t0,tcF-0.5*fdt,rate,onF); checkAbort();
-    await seekTo(tcF+0.25*fdt);
-    const U=OH/720, badge=()=>{ g.save(); g.font=`700 ${16*U}px "IBM Plex Sans",sans-serif`; const w=g.measureText("CONTACT").width+28*U; g.fillStyle="rgba(255,235,60,.95)"; roundRect(g,(OW-w)/2,16*U,w,32*U,8*U); g.fill(); g.fillStyle="#111"; g.fillText("CONTACT",(OW-w)/2+14*U,38*U); g.restore(); };
-    const hold=(ms)=>new Promise(res=>{ const end=performance.now()+ms; const iv=setInterval(()=>{ paint(A.tc,false); badge(); if(performance.now()>end){ clearInterval(iv); res(); } },66); });
-    paint(A.tc,false); badge(); await hold(1600);
-    await playFrames(tcF+0.5*fdt,t1,rate,onF);
-  } else await playFrames(t0,t1,rate,onF);
+  const U=OH/720, badge=()=>{ g.save(); g.font=`700 ${16*U}px "IBM Plex Sans",sans-serif`; const w=g.measureText("CONTACT").width+28*U; g.fillStyle="rgba(255,235,60,.95)"; roundRect(g,(OW-w)/2,16*U,w,32*U,8*U); g.fill(); g.fillStyle="#111"; g.fillText("CONTACT",(OW-w)/2+14*U,38*U); g.restore(); };
+  // one straight pass with every frame of the clip (no freeze), so the replay player can slow it, step it and run it backwards
+  const onF=(t)=>{ curT=t; paint(t,false); if(t>=A.tc-0.5*fdt && t<A.tc+2.5*fdt) badge(); tmap.push([t,(performance.now()-recStart)/1000]); prog(0.75+0.18*(t-t0)/(t1-t0),"Drawing the overlay video…"); };
+  await playFrames(t0,t1,rate,onF);
   checkAbort();
+  const holdAt=(performance.now()-recStart)/1000;
   // final hold: the contact frame with the full swing and ball path drawn
   await seekTo(tcF+0.25*fdt); paint(A.tc,true);
   const poster=await new Promise(r=>{ const p=document.createElement("canvas"); p.width=640; p.height=Math.round(640*OH/OW); p.getContext("2d").drawImage(cv,0,0,p.width,p.height); p.toBlob(r,"image/jpeg",0.82); });
   const holdEnd=performance.now()+3200; await new Promise(res=>{ const iv=setInterval(()=>{ paint(A.tc,true); if(performance.now()>holdEnd){ clearInterval(iv); res(); } },66); });
   await new Promise(res=>{ rec.onstop=res; rec.stop(); });
+  const play=playMeta(tmap,A.k,fdt,(performance.now()-recStart)/1000,holdAt,[
+    A.pitchPts&&A.pitchPts.length? {t:A.pitchPts[0].t,label:"Pitch",kind:"pitch"}:null,
+    A.bat&&Number.isFinite(A.bat.tl)? {t:A.bat.tl,label:"Swing start",kind:"swing"}:null,
+    {t:A.tc,label:"Contact",kind:"contact"}],
+    [A.bat&&Number.isFinite(A.bat.tl)? A.bat.tl-0.12*A.k : A.tc-0.35*A.k, A.tc+0.35*A.k]);
   let contact=null; try{ contact=await contactShot(A,vw,vh,PW); }catch(e){ console.warn("contact shot",e); }
-  const type=mime.split(";")[0]; return {blob:new Blob(chunks,{type}), poster, mime:type, contact};
+  const type=mime.split(";")[0]; return {blob:new Blob(chunks,{type}), poster, mime:type, contact, play};
 }
 
 /* contact-point still: the frame at contact, cropped around the batter, ball ringed and bat drawn */
@@ -1987,7 +1999,7 @@ async function analyzeAndSave(file,batter,note,sessionId,opts){
   const rec={ sport:SPORT, batter, note, sessionId:sessionId||null, createdAt:new Date().toISOString(), by:S.myId||null, source:"phone", clip:file.name.slice(0,120),
     pitchRel:A.pitchRel?round(A.pitchRel,1):null, wx:A.wx||null, spinEst:A.spinEst||null, ev:round(A.ev,1), la:round(A.la,1), result:A.result, carry:A.carry?round(A.carry,0):null, apex:A.apex?round(A.apex,1):null, hang:A.hang?round(A.hang,2):null,
     bounceFt:A.bounceFt!=null?round(A.bounceFt,1):null, pitch:A.pitch?round(A.pitch,1):null, l2c:A.l2c?round(A.l2c,3):null, batSpeed:A.batSpeed?round(A.batSpeed,1):null,
-    evRange:A.ev!=null?`${Math.round(A.ev*0.9)}–${Math.round(A.ev*1.1)} mph`:null, scaleSource:A.scaleSource, slowFactor:A.k, flags:A.flags, mime:out.mime, batPath:!!A.bat };
+    evRange:A.ev!=null?`${Math.round(A.ev*0.9)}–${Math.round(A.ev*1.1)} mph`:null, scaleSource:A.scaleSource, slowFactor:A.k, flags:A.flags, mime:out.mime, batPath:!!A.bat, play:out.play||null };
   let saved=false, saveMsg="";
   step("save","on"); prog(0.95,"Saving to the library…");
   if(S.db && S.assets){
@@ -2046,7 +2058,7 @@ function showBatch(results,total,done){
 const round=(v,d)=>(v==null||!isFinite(v))? null : Math.round(v*10**d)/10**d;
 function showResult(rec,out,saved,saveMsg){
   const p=$("#resultPanel"); p.replaceChildren();
-  const v=document.createElement("video"); v.className="player"; v.controls=true; v.playsInline=true; v.src=URL.createObjectURL(out.blob); v.autoplay=true; v.muted=true; v.loop=true;
+  const v=SLReplay.create(URL.createObjectURL(out.blob),{play:out.play});
   const m=document.createElement("div"); m.className="msg "+(saved?"ok":""); m.textContent= saved? `Saved${rec.batter?" for "+rec.batter:""}${rec.sessionId?" in "+sessTitle(sessById(rec.sessionId)):""}.` : saveMsg;
   p.append(v, statsBlock(rec), m);
   if(saved && rec.id && S.db){ const st={spray:null,outcome:null}; const sp=el("div","panel"); sp.append(el("h3","sec-h","Where did it go?"));
@@ -2571,14 +2583,15 @@ async function pRender(R){
     pDrawPanel(g,R,OW,OH, final?1:Math.max(0,Math.min(1,(t-tr1)/(0.12*R.k))));
     g.save(); g.font=`700 ${16*U}px "IBM Plex Sans",sans-serif`; const tag=(R.view==="plate"?"BEHIND THE PLATE":"BEHIND THE PITCHER")+" · PITCH TRACER"; const tw=g.measureText(tag).width; g.fillStyle="rgba(8,12,20,.8)"; roundRect(g,OW-tw-40*U,18*U,tw+24*U,32*U,8*U); g.fill(); g.fillStyle="#fff"; g.fillText(tag,OW-tw-28*U,40*U); g.restore();
     pg.drawImage(cv,0,0,prev.width,prev.height); };
-  await seekTo(t0); paint(t0,false); rec.start(250);
-  await playFrames(t0,t1,Math.min(1,0.125*R.k),(t)=>{ paint(t,false); pprog(0.72+0.2*(t-t0)/(t1-t0),"Drawing the pitch tracer video…"); });
-  checkAbort();
+  await seekTo(t0); paint(t0,false); rec.start(250); const recStart=performance.now(); const tmap=[];
+  await playFrames(t0,t1,Math.min(1,0.125*R.k),(t)=>{ paint(t,false); tmap.push([t,(performance.now()-recStart)/1000]); pprog(0.72+0.2*(t-t0)/(t1-t0),"Drawing the pitch tracer video…"); });
+  checkAbort(); const holdAt=(performance.now()-recStart)/1000;
   await seekTo(tr1); paint(tr1,true);
   const poster=await new Promise(r=>{ const p=document.createElement("canvas"); p.width=960; p.height=Math.round(960*OH/OW); p.getContext("2d").drawImage(cv,0,0,p.width,p.height); p.toBlob(r,"image/jpeg",0.85); });
   const holdEnd=performance.now()+3200; await new Promise(res=>{ const iv=setInterval(()=>{ paint(tr1,true); if(performance.now()>holdEnd){ clearInterval(iv); res(); } },66); });
   await new Promise(res=>{ rec.onstop=res; rec.stop(); });
-  const type=mime.split(";")[0]; return {blob:new Blob(chunks,{type}), poster, mime:type}; }
+  const play=playMeta(tmap,R.k,1/(R.fileFps||30),(performance.now()-recStart)/1000,holdAt,[{t:tr0,label:"Release",kind:"release"},{t:tr1,label:"Catch",kind:"catch"}],[tr0-0.08*R.k,tr1+0.08*R.k]);
+  const type=mime.split(";")[0]; return {blob:new Blob(chunks,{type}), poster, mime:type, play}; }
 
 /* ---------- add-pitch sheet */
 let PCLIPS=[], P_VIEW="plate", P_HAND="R";
@@ -2616,7 +2629,7 @@ async function pAnalyzeAndSave(file,meta,opts){
   const {R,out}=await pAnalyze(file,{...opts,hand:meta.hand});
   const rec={ sport:SPORT, pitcher:meta.pitcher, hand:meta.hand, type:meta.type, note:meta.note, sessionId:meta.sessionId||null, createdAt:new Date().toISOString(), by:S.myId||null, source:"phone", clip:file.name.slice(0,120),
     view:R.view, velo:round(R.v0,1), veloPlate:round(R.vplate,1), ivb:round(R.ivb,1), hbArm:round(meta.hand==="L"? R.hbCR : -R.hbCR,1), hbCatcherRight:round(R.hbCR,1),
-    spin:R.rpm? Math.round(R.rpm) : null, spinConf:round(R.spinConf,2), flight:round(R.T,3), releaseAt:round(R.seg[0].t,3), catchAt:round(R.seg[R.seg.length-1].t,3), relFt:R.relFt, slowFactor:R.k, fps:R.fileFps, knownVelo:opts.known||null, flags:R.flags, mime:out.mime };
+    spin:R.rpm? Math.round(R.rpm) : null, spinConf:round(R.spinConf,2), flight:round(R.T,3), releaseAt:round(R.seg[0].t,3), catchAt:round(R.seg[R.seg.length-1].t,3), relFt:R.relFt, slowFactor:R.k, fps:R.fileFps, knownVelo:opts.known||null, flags:R.flags, mime:out.mime, play:out.play||null };
   R.hand=meta.hand;
   let saved=false, saveMsg=""; pstep("save","on"); pprog(0.95,"Saving to the library…");
   if(S.db&&S.assets){ try{ const up=await S.assets.upload(out.blob,{type:out.mime}); rec.videoId=up.id; if(out.poster){ try{ const pu=await S.assets.upload(out.poster,{type:"image/jpeg"}); rec.posterId=pu.id; }catch{} }
@@ -2653,7 +2666,7 @@ const sgnIn=(v)=> v==null? "—" : (v>=0?"+":"−")+fmt(Math.abs(v),1)+" in";
 const armTxt=(v)=> v==null? "—" : fmt(Math.abs(v),1)+" in "+(v>=0?"arm":"glove");
 function pShowResult(r){
   const {rec,out,saved,saveMsg}=r; const p=$("#pResult"); p.replaceChildren(); $("#pWork").hidden=true; p.hidden=false;
-  const v=el("video","player"); v.controls=true; v.playsInline=true; v.muted=true; v.src=URL.createObjectURL(out.blob); p.append(v);
+  p.append(SLReplay.create(URL.createObjectURL(out.blob),{play:out.play,loopLabel:"Loop the pitch"}));
   p.append(pStatsBlock(rec));
   if(rec.flags&&rec.flags.length) for(const f of rec.flags) p.append(el("div","msg",f));
   p.append(el("div",saved?"msg ok":"msg err", saved?"Saved to the library.":saveMsg));
@@ -2794,7 +2807,7 @@ function veloChart(list){ const pts=list.filter(p=>p.velo!=null).map(p=>({t:Date
 
 /* pitch detail */
 function pOpenDetail(p){ if(!p) return; const body=$("#pDetBody"); body.replaceChildren(); $("#pDetTitle").textContent=p.pitcher||"Pitch";
-  if(p.videoId){ const v=el("video","player"); v.controls=true; v.playsInline=true; v.muted=true; v.preload="metadata"; v.src=SL_BLOB+p.videoId; if(p.posterId) v.poster=SL_BLOB+p.posterId; body.append(v); }
+  if(p.videoId){ body.append(SLReplay.create(SL_BLOB+p.videoId,{play:p.play||null, poster:p.posterId? SL_BLOB+p.posterId : "", loopLabel:"Loop the pitch"})); }
   body.append(pStatsBlock(p));
   const meta=[fmtDate(p.createdAt), sessTitle(sessById(p.sessionId)), ptype(p.type).name, p.view==="pitcher"?"filmed behind the pitcher":"filmed behind the plate", p.source==="laptop"?"laptop analysis":"phone analysis"].filter(Boolean).join(" · "); body.append(el("div","note",meta));
   if(p.note) body.append(el("div",null,p.note)); for(const f of (p.flags||[])) body.append(el("div","msg",f));
