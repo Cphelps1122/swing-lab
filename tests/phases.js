@@ -34,4 +34,11 @@ ok(filled.every(p=>Math.abs(p.y-(400-300*p.t+500*p.t*p.t))<1.5 && Math.abs(p.x-(
 const O=[]; for(let i=0;i<8;i++){ const t=i/60; O.push({t,x:100+900*t,y:400-300*t}); } O[4].y+=30;
 const D=P.dropOutliers(O); ok(D.length===7 && !D.includes(O[4]), 'drops the one far-off point');
 const D2=P.dropOutliers(O.filter((_,i)=>i!==4)); ok(D2.length===7, 'keeps clean points');
+// body loads: hips turn from square (wide) to open (narrow) over 0.1 s before contact
+const BL=[]; for(let i=0;i<=40;i++){ const t=i/60; const u=Math.max(0,Math.min(1,(t-0.45)/0.1)); const hw=40*Math.cos(u*Math.PI/2*0.95), sw=50*Math.cos(Math.max(0,Math.min(1,(t-0.48)/0.1))*Math.PI/2*0.95);
+  BL.push({t, lh:{x:300-hw/2,y:500}, rh:{x:300+hw/2,y:500}, ls:{x:300-sw/2,y:400}, rs:{x:300+sw/2,y:400}, la:{x:250,y:700}, ra:{x:400,y:700}, lk:{x:260,y:600}, rk:{x:390,y:600}, hip:{x:300+40*t,y:500}, bh:300}); }
+P.frontFoot(BL,{dirX:1}); const bl=P.bodyLoad(BL,{k:1,at:{contact:0.6,down:0.4,load:0.1}});
+console.log(JSON.stringify(bl));
+ok(bl && bl.hipSpeed>600 && bl.hipSpeed<1000, 'hip turn speed ~850 deg/s');
+ok(bl && bl.hipLead>0, 'hips turn before shoulders');
 console.log(pass+' passed, '+fail+' failed'); process.exit(fail?1:0);

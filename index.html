@@ -372,8 +372,18 @@ table.t tbody tr:hover td{background:var(--surface-2)}
           <div class="field"><label for="fpsSel">Clip type</label>
             <select id="fpsSel"><option value="auto">Detect automatically</option><option value="1">Real time (as recorded)</option><option value="4">Slowed 4× (120 fps Slo-Mo export)</option><option value="8">Slowed 8× (240 fps Slo-Mo export)</option></select></div>
         </div>
-        <p class="note">Speeds are scaled from the ball's size on screen and checked against the pitch. Entering the pitch speed from a radar gun makes every number more reliable.</p>
+        <div class="field" style="margin-top:6px"><label>Field ruler (2 taps)</label>
+          <div class="row" style="align-items:center;gap:8px"><button class="btn" type="button" id="rulerBtn" disabled>Set the ruler</button><button class="btn" type="button" id="rulerClear" hidden>Clear</button><span class="note" id="rulerNote">Not set: speeds are scaled from the ball and bat.</span></div></div>
+        <p class="note">Speeds are scaled from the ball's size on screen and checked against the pitch. Entering the pitch speed from a radar gun makes every number more reliable. The field ruler (tap two spots a known distance apart, like the plate and the rubber) is remembered for this camera spot.</p>
       </details>
+      <div class="ruler" id="rulerBox" hidden>
+        <p class="note" id="rulerTip" style="margin:0 0 6px">Tap the first spot (e.g. the back point of home plate).</p>
+        <canvas id="rulerCv" style="width:100%;height:auto;border-radius:8px;touch-action:none;cursor:crosshair"></canvas>
+        <div class="row" style="margin-top:8px;align-items:center;gap:8px">
+          <select id="rulerDist"></select><input type="number" id="rulerFt" inputmode="decimal" min="3" max="200" step="0.5" placeholder="Feet" style="width:90px" hidden>
+          <button class="btn primary" type="button" id="rulerSave" disabled>Use this ruler</button><button class="btn" type="button" id="rulerCancel">Cancel</button>
+        </div>
+      </div>
       <label class="inline-check"><input type="checkbox" id="useBat" checked><span>Trace the bat path with body tracking (runs on this device; adds about 10–30 seconds)</span></label>
       <div class="row"><button class="btn primary" type="button" id="analyzeBtn" disabled>Analyze swing</button><span class="note">Keep this screen open until it finishes.</span></div>
     </div>
@@ -744,6 +754,11 @@ function statsBlock(s){
   if (tm.stride) add("Stride", fmt(tm.stride,2)+" s", "foot up to foot down");
   if (tm.footToContact) add("Foot down to contact", fmt(tm.footToContact,2)+" s", "");
   if (tm.loadToContact) add("Load to contact", fmt(tm.loadToContact,2)+" s", "whole swing");
+  const bd=s.body||{};
+  if (bd.hipSpeed) add("Hip turn speed", fmt(bd.hipSpeed)+"°/s", "peak · estimate");
+  if (bd.shoulderSpeed) add("Shoulder turn speed", fmt(bd.shoulderSpeed)+"°/s", bd.hipLead!=null? (Math.abs(bd.hipLead)<0.01? "hips and shoulders peaked together" : bd.hipLead>0? `hips peaked ${fmt(bd.hipLead*1000)} ms first (good order)` : `shoulders peaked ${fmt(-bd.hipLead*1000)} ms first`) : "peak · estimate");
+  if (bd.frontKnee!=null) add("Front knee at contact", fmt(bd.frontKnee)+"°", bd.kneeExtend!=null? (bd.kneeExtend>=0? `straightened ${fmt(bd.kneeExtend)}° from foot down (braced)` : `bent ${fmt(-bd.kneeExtend)}° more after foot down`) : "180° = straight");
+  if (bd.shiftTo!=null) add("Weight shift", `${fmt(bd.shiftFrom)}% → ${fmt(bd.shiftTo)}%`, "hips from back foot (0%) to front foot (100%)");
   return wrap;
 }
 
@@ -1126,7 +1141,7 @@ function renderClips(){
   if(n>1) CLIPS.forEach((c,i)=>{ const r=el("div","cliprow"); const nm=el("span","nm",c.file.name); const inp=el("input"); inp.type="text"; inp.placeholder="Hitter (optional)"; inp.setAttribute("list","batterList"); inp.setAttribute("aria-label","Hitter for "+c.file.name); if(c.input) inp.value=c.input.value; c.input=inp;
     const x=el("button",null,"×"); x.type="button"; x.setAttribute("aria-label","Remove "+c.file.name); x.onclick=()=>{ CLIPS.splice(i,1); renderClips(); }; r.append(nm,inp,x); box.append(r); });
   else CLIPS.forEach(c=>c.input=null);
-  $("#analyzeBtn").disabled=!n; $("#analyzeBtn").textContent= n>1? `Analyze ${n} swings` : "Analyze swing";
+  $("#analyzeBtn").disabled=!n; $("#analyzeBtn").textContent= n>1? `Analyze ${n} swings` : "Analyze swing"; $("#rulerBtn").disabled=!n;
 }
 const READY=(()=>{ const d=document.createElement("div"); d.id="readyNote"; d.hidden=true; d.setAttribute("role","status");
   d.style.cssText="position:fixed;left:50%;transform:translateX(-50%);bottom:calc(24px + env(safe-area-inset-bottom,0px));z-index:90;background:var(--ink);color:var(--bg);padding:12px 16px;border-radius:12px;font-weight:600;max-width:90vw;text-align:center;box-shadow:0 6px 24px rgba(0,0,0,.3)";
@@ -1135,6 +1150,33 @@ const READY=(()=>{ const d=document.createElement("div"); d.id="readyNote"; d.hi
 for (const id of ["#recInput","#pickInput","#pPickInput","#pRecInput"]) { const inp=$(id); if(!inp) continue;
   inp.addEventListener("click",()=>READY.show());
   inp.addEventListener("cancel",()=>READY.hide()); inp.addEventListener("change",()=>READY.hide()); }
+/* ---------- field ruler: 2 taps on a frame of the clip + the distance between them (remembered per device) */
+const RULER_KEY="swinglab.ruler";
+function rulerGet(){ try{ const r=JSON.parse(localStorage.getItem(RULER_KEY)||"null"); return r&&r.ft>0&&r.p&&r.p.length===2? r : null; }catch{ return null; } }
+function rulerShow(){ const r=rulerGet(); $("#rulerNote").textContent= r? `Set: ${fmt(r.ft,1)} ft between your two taps${r.label?` (${r.label})`:""}.` : "Not set: speeds are scaled from the ball and bat."; $("#rulerClear").hidden=!r; $("#rulerBtn").textContent= r? "Set it again" : "Set the ruler"; }
+const RUL={pts:[],img:null};
+function rulerDists(){ const d=SPC.dist, base=isBB()?90:60; return [[d,`Home plate to the rubber (${fmt(d,1)} ft)`],[base,`Home to first base (${base} ft)`],[isBB()?127.3:84.9,`Home to second base (${isBB()?"127 ft 4 in":"84 ft 10 in"})`],[0,"Other distance…"]]; }
+function rulerDraw(){ const c=$("#rulerCv"), g=c.getContext("2d"); if(RUL.img) g.drawImage(RUL.img,0,0,c.width,c.height);
+  g.lineWidth=Math.max(2,c.width/400); g.strokeStyle="#ffd400"; g.fillStyle="#ffd400";
+  RUL.pts.forEach((p,i)=>{ g.beginPath(); g.arc(p.x*c.width,p.y*c.height,c.width/120,0,7); g.fill(); g.font=`700 ${Math.round(c.width/45)}px sans-serif`; g.fillText(String(i+1),p.x*c.width+c.width/80,p.y*c.height-c.width/80); });
+  if(RUL.pts.length===2){ g.beginPath(); g.moveTo(RUL.pts[0].x*c.width,RUL.pts[0].y*c.height); g.lineTo(RUL.pts[1].x*c.width,RUL.pts[1].y*c.height); g.stroke(); }
+  $("#rulerTip").textContent= RUL.pts.length===0? "Tap the first spot (e.g. the back point of home plate)." : RUL.pts.length===1? "Tap the second spot (e.g. the front of the pitcher's rubber)." : "Pick the distance between them, then Use this ruler. Tap again to start over.";
+  $("#rulerSave").disabled=RUL.pts.length<2; }
+$("#rulerBtn").onclick=async()=>{ if(!CLIPS.length) return; const v=document.createElement("video"); v.muted=true; v.playsInline=true; v.src=URL.createObjectURL(CLIPS[0].file);
+  await new Promise(r=>{ v.onloadeddata=r; v.onerror=r; }); try{ v.currentTime=Math.min(1,(v.duration||2)/3); await new Promise(r=>{ v.onseeked=r; setTimeout(r,1500); }); }catch{}
+  const c=$("#rulerCv"); c.width=Math.min(1600,v.videoWidth||1280); c.height=Math.round(c.width*(v.videoHeight||720)/(v.videoWidth||1280));
+  const cc=document.createElement("canvas"); cc.width=c.width; cc.height=c.height; cc.getContext("2d").drawImage(v,0,0,c.width,c.height); RUL.img=cc; RUL.pts=[];
+  $("#rulerDist").replaceChildren(...rulerDists().map(([ft,l])=>new Option(l,String(ft)))); $("#rulerFt").hidden=true; $("#rulerBox").hidden=false; rulerDraw(); URL.revokeObjectURL(v.src); };
+$("#rulerCv").addEventListener("pointerdown",(e)=>{ const c=$("#rulerCv"), b=c.getBoundingClientRect(); const p={x:(e.clientX-b.left)/b.width, y:(e.clientY-b.top)/b.height}; if(RUL.pts.length>=2) RUL.pts=[]; RUL.pts.push(p); rulerDraw(); });
+$("#rulerDist").onchange=()=>{ $("#rulerFt").hidden=$("#rulerDist").value!=="0"; };
+$("#rulerCancel").onclick=()=>{ $("#rulerBox").hidden=true; };
+$("#rulerSave").onclick=()=>{ const sel=$("#rulerDist"); const ft= sel.value==="0"? parseFloat($("#rulerFt").value) : parseFloat(sel.value);
+  if(!(ft>=3&&ft<=200)){ $("#rulerTip").textContent="Type the distance in feet (3 to 200)."; return; }
+  const label= sel.value==="0"? "" : sel.options[sel.selectedIndex].text.replace(/ \(.*$/,"");
+  try{ localStorage.setItem(RULER_KEY, JSON.stringify({p:RUL.pts, ft, label, w:$("#rulerCv").width, h:$("#rulerCv").height, at:Date.now()})); }catch{}
+  $("#rulerBox").hidden=true; rulerShow(); };
+$("#rulerClear").onclick=()=>{ try{ localStorage.removeItem(RULER_KEY); }catch{} rulerShow(); };
+rulerShow();
 function toastMsg(msg){ const d=$("#readyNote"); d.textContent=msg; d.hidden=false; setTimeout(()=>{ d.hidden=true; d.textContent="Getting your video ready… long or 4K clips can take a minute. Trimming to a few seconds around the swing is fastest."; },7000); }
 for (const id of ["#recInput","#pickInput"]) $(id).addEventListener("change",async(e)=>{ READY.hide(); const fl=[...(e.target.files||[])]; e.target.value="";
   const long=[]; for(const f of fl){ try{ const v=document.createElement("video"); v.preload="metadata"; v.src=URL.createObjectURL(f); await new Promise(r=>{ v.onloadedmetadata=r; v.onerror=r; setTimeout(r,4000); }); if(v.duration>20) long.push(Math.round(v.duration)); URL.revokeObjectURL(v.src); }catch{} }
@@ -1965,7 +2007,12 @@ async function analyze(file,opts){
       else k=1;
     }
     let scaleSource="scale from ball size";
-    if(known && pitchPx){ scale = pitchPx*k/(known/MPH); scaleSource="scale from known pitch speed"; }
+    // field ruler: two taps a known distance apart (fractions of the frame), turned into this clip's pixels per foot
+    let rulerScale=null;
+    if(opts.ruler && opts.ruler.p && opts.ruler.ft>0){ const [a,b]=opts.ruler.p; const PH_=Math.round(vh*PW/vw); const d=Math.hypot((b.x-a.x)*PW,(b.y-a.y)*PH_); if(d>PW*0.05) rulerScale=d/opts.ruler.ft; }
+    if(rulerScale && !known){ if(scale && Math.abs(rulerScale/scale-1)>0.35) flags.push(`The field ruler and the ball's size disagree by ${Math.round(Math.abs(rulerScale/scale-1)*100)}% on the scale; the ruler was used. If the camera moved since you set it, set it again.`);
+      scale=rulerScale; scaleSource="scale from your field ruler"; }
+    else if(known && pitchPx){ scale = pitchPx*k/(known/MPH); scaleSource="scale from known pitch speed"; }
     else if(!scale && pitchPx){ scale=pitchPx*k/(SPC.pitchTyp/MPH); scaleSource=`scale assumed from a typical ${SPC.pitchTyp} mph pitch`; flags.push("The ball was too small to measure, so speeds assume a typical pitch speed. Enter the real pitch speed for better numbers."); }
     else if(!scale){ scale=PW/40; scaleSource="rough scale"; flags.push("Couldn't set the scale from this clip; numbers are rough."); }
     if(k>1 && !noHit){ ({hvx,hvy,n:nFit}=fitHit(k)); hitPx=Math.hypot(hvx,hvy); }
@@ -1993,14 +2040,14 @@ async function analyze(file,opts){
         if(B.keys.length>=5){ const tipD=catmull(B.keys.map(q=>({t:q.t,x:q.tip.x,y:q.tip.y})),10), knobD=catmull(B.keys.map(q=>({t:q.t,x:q.knob.x,y:q.knob.y})),10);
           const t0=B.keys[0].t, t1=B.keys[B.keys.length-1].t; const tl=B.launchT && B.launchT<tc ? B.launchT : tc-0.15*k;
           A.bat={keys:B.keys,tip:tipD,knob:knobD,t0,t1,tl,tc,crop:B.crop}; A.l2c=(tc-tl)/k;
-          try{ if(window.SLPhase && B.pose && B.pose.length>=6){ SLPhase.frontFoot(B.pose,{dirX:pdir[0]}); const ph=SLPhase.hit(B.pose,{tc,launchT:B.launchT&&B.launchT<tc?B.launchT:null,k,dirX:pdir[0]}); if(ph){ A.phase=ph.at; A.tm=ph.tm; } } }catch(e){ console.warn("phases",e); } A.batSpeed=batSpeedOf(B.allKeys||B.keys,tc,k,scale); window.__rawBat=A.batSpeed; if(!(A.batSpeed>15&&A.batSpeed<(isBB()?95:85))){ flags.push("Bat speed couldn\u2019t be read reliably on this clip, so it was left out."); A.batSpeed=null; if(window.__batSource==="estimate"){ A.bat=null; flags.push("The bat couldn\u2019t be followed clearly on this clip, so the bat path was left off."); } } if(!(A.l2c>0.08&&A.l2c<0.4)){ A.l2c=null; } step("bat","done"); }
+          try{ if(window.SLPhase && B.pose && B.pose.length>=6){ SLPhase.frontFoot(B.pose,{dirX:pdir[0]}); const ph=SLPhase.hit(B.pose,{tc,launchT:B.launchT&&B.launchT<tc?B.launchT:null,k,dirX:pdir[0]}); if(ph){ A.phase=ph.at; A.tm=ph.tm; const bl=SLPhase.bodyLoad(B.pose,{k,at:ph.at}); if(bl) A.body=bl; } } }catch(e){ console.warn("phases",e); } A.batSpeed=batSpeedOf(B.allKeys||B.keys,tc,k,scale); window.__rawBat=A.batSpeed; if(!(A.batSpeed>15&&A.batSpeed<(isBB()?95:85))){ flags.push("Bat speed couldn\u2019t be read reliably on this clip, so it was left out."); A.batSpeed=null; if(window.__batSource==="estimate"){ A.bat=null; flags.push("The bat couldn\u2019t be followed clearly on this clip, so the bat path was left off."); } } if(!(A.l2c>0.08&&A.l2c<0.4)){ A.l2c=null; } step("bat","done"); }
         else { flags.push("Body tracking couldn't place the bat in enough frames, so the bat path was skipped."); step("bat","skip"); }
       }catch(e){ if(JOB.abort) throw e; const code=e&&e.code; flags.push("Bat tracing was skipped ("+(code||e.message||"error")+"). Check your connection the first time; the body-tracking model downloads once."); step("bat","skip"); }
     } else step("bat","skip");
     // ---- physics pass: combine rulers (ball + bat), game-day air, drag + backspin + wind, pitch out of the hand, collision check
     if(window.SLPhys){ try{
       const fused=SLPhys.fuseScale(SPC, scaleSource==="scale from ball size"? scale:null, diam, A.bat? window.__batLenPx : null);
-      if(fused && !known && Math.abs(fused.scale/scale-1)>0.005){ const r=scale/fused.scale; scale=fused.scale; A.scale=scale;
+      if(fused && !known && !rulerScale && Math.abs(fused.scale/scale-1)>0.005){ const r=scale/fused.scale; scale=fused.scale; A.scale=scale;
         if(A.ev!=null) A.ev*=r; if(A.pitch) A.pitch*=r; if(A.batSpeed) A.batSpeed*=r; if(A.bounceFt!=null) A.bounceFt*=r;
         A.scaleSource=fused.parts.length>1? "scale from ball size + bat length" : A.scaleSource; }
       const wx=await Promise.race([wxP,new Promise(r=>setTimeout(()=>r(null),6000))]);
@@ -2027,7 +2074,7 @@ async function analyzeAndSave(file,batter,note,sessionId,opts){
   const {A,out}=res;
   const rec={ sport:SPORT, batter, note, sessionId:sessionId||null, createdAt:new Date().toISOString(), by:S.myId||null, source:"phone", clip:file.name.slice(0,120),
     pitchRel:A.pitchRel?round(A.pitchRel,1):null, wx:A.wx||null, spinEst:A.spinEst||null, ev:round(A.ev,1), la:round(A.la,1), result:A.result, carry:A.carry?round(A.carry,0):null, apex:A.apex?round(A.apex,1):null, hang:A.hang?round(A.hang,2):null,
-    bounceFt:A.bounceFt!=null?round(A.bounceFt,1):null, pitch:A.pitch?round(A.pitch,1):null, l2c:A.l2c?round(A.l2c,3):null, batSpeed:A.batSpeed?round(A.batSpeed,1):null, tm:A.tm&&Object.keys(A.tm).length?A.tm:null,
+    bounceFt:A.bounceFt!=null?round(A.bounceFt,1):null, pitch:A.pitch?round(A.pitch,1):null, l2c:A.l2c?round(A.l2c,3):null, batSpeed:A.batSpeed?round(A.batSpeed,1):null, tm:A.tm&&Object.keys(A.tm).length?A.tm:null, body:A.body||null,
     evRange:A.ev!=null?`${Math.round(A.ev*0.9)}–${Math.round(A.ev*1.1)} mph`:null, scaleSource:A.scaleSource, slowFactor:A.k, flags:A.flags, mime:out.mime, batPath:!!A.bat, play:out.play||null };
   let saved=false, saveMsg="";
   step("save","on"); prog(0.95,"Saving to the library…");
@@ -2043,7 +2090,7 @@ async function analyzeAndSave(file,batter,note,sessionId,opts){
 }
 $("#analyzeBtn").onclick=async()=>{
   if(!CLIPS.length) return;
-  const opts={ fps:$("#fpsSel").value, knownPitch:parseFloat($("#knownPitch").value)||0, useBat:$("#useBat").checked, auto:CLIPS.length>1 };
+  const opts={ fps:$("#fpsSel").value, knownPitch:parseFloat($("#knownPitch").value)||0, useBat:$("#useBat").checked, auto:CLIPS.length>1, ruler:rulerGet() };
   const batterAll=$("#batterName").value.trim(), note=$("#noteInput").value.trim(), sessionId=$("#sessSel").value||null;
   const items=CLIPS.map(c=>({file:c.file, batter:(c.input&&c.input.value.trim())||batterAll}));
   $("#phoneForm").hidden=true; $("#workPanel").hidden=false; $("#resultPanel").hidden=true; $("#resultPanel").replaceChildren();

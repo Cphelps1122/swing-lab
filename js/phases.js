@@ -160,7 +160,7 @@
     const la = P(27), ra = P(28), lw = P(15), rw = P(16), lh = P(23), rh = P(24), ls = P(11), rs = P(12);
     const mid = (a, b) => a && b ? { x: (a.x + b.x) / 2, y: (a.y + b.y) / 2 } : (a || b);
     const sh = mid(ls, rs), an = mid(la, ra);
-    return { t, la, ra, hand: mid(lw, rw), hip: mid(lh, rh), bh: sh && an ? Math.hypot(an.x - sh.x, an.y - sh.y) * 1.25 : NaN };
+    return { t, la, ra, lh, rh, ls, rs, lk: P(25), rk: P(26), hand: mid(lw, rw), hip: mid(lh, rh), bh: sh && an ? Math.hypot(an.x - sh.x, an.y - sh.y) * 1.25 : NaN };
   }
 
   // picks the front ankle for every sample: hitting = the one toward the pitcher; pitching = the glove-side one
@@ -168,9 +168,54 @@
     let useL;
     if (how && how.hand) useL = how.hand !== "L";                        // right-hander strides with the left foot
     else { const dirX = how && how.dirX >= 0 ? 1 : -1; const d = med(S.filter(q => q.la && q.ra).slice(0, 8).map(q => (q.la.x - q.ra.x) * dirX)); useL = d < 0; }  // further toward the pitcher (against the pitch's travel)
-    for (const q of S) { q.fa = useL ? q.la : q.ra; q.ba = useL ? q.ra : q.la; }
+    for (const q of S) { q.fa = useL ? q.la : q.ra; q.ba = useL ? q.ra : q.la; q.fk = useL ? q.lk : q.rk; q.fh = useL ? q.lh : q.rh; }
     return S;
   }
 
-  window.SLPhase = { gapFill, dropOutliers, hit, pitch, sample, frontFoot, _fit: fit };
+  /* ---------------------------------------------------------------- body loads (estimates from one side view)
+     Seen from the side, hips and shoulders look widest when they're closed (pointing at the pitcher) and narrowest
+     when they've turned to face him, so the turn is acos(width now / widest width). That gives how fast they turn,
+     and which turns first (hips before shoulders is the good order). Plus the front knee (how hard the front leg
+     braces) and how far the hips move from the back foot toward the front foot (weight shift). */
+  function bodyLoad(S, o) {
+    const { k } = o, at = o.at || {};
+    S = (S || []).filter(q => q && Number.isFinite(q.t)).sort((a, b) => a.t - b.t);
+    if (S.length < 8 || !Number.isFinite(at.contact)) return null;
+    const out = {};
+    const t0 = Number.isFinite(at.down) ? at.down - 0.15 * k : at.contact - 0.35 * k, t1 = at.contact + 0.06 * k;
+    const turn = (A, B) => {
+      const W = S.filter(q => q[A] && q[B] && q.t >= t0 - 0.3 * k && q.t <= t1).map(q => ({ t: q.t, w: Math.abs(q[A].x - q[B].x) }));
+      if (W.length < 6) return null;
+      const sm = W.map((q, i) => ({ t: q.t, w: med(W.slice(Math.max(0, i - 1), i + 2).map(p => p.w)) }));
+      // widest = square to the camera (pointing at the pitcher); that can come mid-stride, so look up to contact
+      const wmax = Math.max(...sm.filter(q => q.t <= at.contact + 0.01 * k).map(q => q.w).concat([0]));
+      if (!(wmax > 4)) return null;
+      const ang = sm.map(q => ({ t: q.t, a: Math.acos(Math.max(-1, Math.min(1, q.w / wmax))) * 180 / Math.PI }));
+      let best = null;
+      for (let i = 0; i < ang.length; i++) {          // turn speed over ~0.05 s of real time (frame to frame is mostly jitter)
+        let j = i + 1; while (j < ang.length && (ang[j].t - ang[i].t) / k < 0.05) j++;
+        if (j >= ang.length || ang[i].t < t0 || ang[j].t > t1) continue;
+        const dt = (ang[j].t - ang[i].t) / k, v = (ang[j].a - ang[i].a) / dt;
+        if (v < 1500 && (!best || v > best.v)) best = { v, t: (ang[i].t + ang[j].t) / 2 };      // faster than 1500 deg/s is a glitch
+      }
+      return best;
+    };
+    const hipT = turn("lh", "rh"), shT = turn("ls", "rs");
+    if (hipT && hipT.v > 50) { out.hipSpeed = Math.round(hipT.v); }
+    if (shT && shT.v > 50) { out.shoulderSpeed = Math.round(shT.v); }
+    if (hipT && shT && hipT.v > 50 && shT.v > 50) out.hipLead = Math.round((shT.t - hipT.t) / k * 1000) / 1000;   // + = hips peak first
+    const knee = (q) => { if (!q || !q.fh || !q.fk || !q.fa) return null;
+      const a = { x: q.fh.x - q.fk.x, y: q.fh.y - q.fk.y }, b = { x: q.fa.x - q.fk.x, y: q.fa.y - q.fk.y };
+      const c = (a.x * b.x + a.y * b.y) / ((Math.hypot(a.x, a.y) * Math.hypot(b.x, b.y)) || 1); return Math.acos(Math.max(-1, Math.min(1, c))) * 180 / Math.PI; };
+    const near = (t) => S.reduce((b, q) => (!b || Math.abs(q.t - t) < Math.abs(b.t - t)) ? q : b, null);
+    const kc = knee(near(at.contact)), kd = Number.isFinite(at.down) ? knee(near(at.down)) : null;
+    if (kc != null) out.frontKnee = Math.round(kc);
+    if (kc != null && kd != null) out.kneeExtend = Math.round(kc - kd);         // + = the front leg straightened (braced)
+    const shiftAt = (q) => q && q.hip && q.fa && q.ba && Math.abs(q.fa.x - q.ba.x) > 4 ? (q.hip.x - q.ba.x) / (q.fa.x - q.ba.x) : null;
+    const s0 = shiftAt(near(Number.isFinite(at.load) ? at.load : t0)), s1 = shiftAt(near(at.contact));
+    if (s0 != null && s1 != null) { out.shiftFrom = Math.round(s0 * 100); out.shiftTo = Math.round(s1 * 100); }
+    return Object.keys(out).length ? out : null;
+  }
+
+  window.SLPhase = { gapFill, dropOutliers, hit, pitch, sample, frontFoot, bodyLoad, _fit: fit };
 })();

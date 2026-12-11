@@ -27,6 +27,10 @@ Every swing and pitch opens in the replay player: play/pause, speeds 0.1×–2×
 - **Pitching:** body tracking on the pitcher marks Stride (stride foot starts) and Foot down before Release; each pitch saves Stride and Foot down to release.
 - **Ball gap-fill:** where the ball wasn't found for a few frames, the trail is filled in on the ball's own path and drawn thinner and dimmer, so you can tell filled from seen. One stray point far off the ball's path is left out of the exit velo and launch angle fit.
 
+## Field ruler and body loads
+- **Field ruler** (Add swing → Accuracy options → Set the ruler): tap two spots a known distance apart on a frame of the clip (home plate to the rubber, home to first, or any distance you type, like the 7-ft batter's box line). It's remembered on this device for that camera spot and becomes the scale for every speed and distance. If it disagrees with the ball's size by more than a third, the swing says so.
+- **Body loads** (estimates from the side view): hip and shoulder turn speed (°/s) and which peaked first, front knee angle at contact and how it changed after foot down, and weight shift (hips from back foot 0% to front foot 100%). True joint forces need a second synced camera.
+
 ## Tests (after any change)
 - `node tests/filecheck.js`
 - `node tests/phases.js` (phase timeline and ball gap-fill math)
