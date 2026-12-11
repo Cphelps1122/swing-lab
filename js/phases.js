@@ -75,25 +75,33 @@
 
   // stride foot: when it starts to move (up or forward) and when it lands again
   function stride(S, k, bh, t1, sideView) {
-    const F0 = S.filter(q => q.fa && q.t <= t1); if (F0.length < 5) return {};
-    // 3-sample median of the ankle: one frame where tracking grabbed the wrong spot shouldn't count as the foot moving
-    const F = F0.map((q, i) => { const w = F0.slice(Math.max(0, i - 1), i + 2); return { t: q.t, fa: { x: med(w.map(p => p.fa.x)), y: med(w.map(p => p.fa.y)) } }; });
-    const n0 = Math.max(3, Math.min(6, Math.floor(F.length / 4)));
+    const R = S.filter(q => q.fa && q.t <= t1); if (R.length < 5) return {};
+    // a frame where tracking put the ankle somewhere else entirely (far from where it was just before and after) is left out
+    const F0 = R.filter((q, i) => { const nb = R.slice(Math.max(0, i - 2), i).concat(R.slice(i + 1, i + 3)); if (nb.length < 2) return true;
+      return Math.hypot(q.fa.x - med(nb.map(p => p.fa.x)), q.fa.y - med(nb.map(p => p.fa.y))) <= 0.12 * bh; });
+    if (F0.length < 5) return {};
+    // then a 3-sample median, so jitter doesn't count as the foot moving (ends kept as they are)
+    const F = F0.map((q, i) => { if (i === 0 || i === F0.length - 1) return { t: q.t, fa: q.fa }; const w = F0.slice(i - 1, i + 2); return { t: q.t, fa: { x: med(w.map(p => p.fa.x)), y: med(w.map(p => p.fa.y)) } }; });
+    const n0 = 3;
     const bx = med(F.slice(0, n0).map(q => q.fa.x)), by = med(F.slice(0, n0).map(q => q.fa.y));
     const off = F.map(q => Math.hypot(q.fa.x - bx, q.fa.y - by));
-    const noise = Math.max(0.006 * bh, med(off.slice(0, n0)) * 2.5);
-    let up = -1; for (let i = n0; i < F.length - 1; i++) if (off[i] > noise + 0.03 * bh && off[i + 1] > noise + 0.03 * bh) { up = i; break; }
+    // tracking jitter: the typical frame-to-frame wobble of a foot that isn't going anywhere
+    const steps = F.slice(1).map((q, i) => Math.hypot(q.fa.x - F[i].fa.x, q.fa.y - F[i].fa.y)).sort((x, y) => x - y);
+    const jit = steps[Math.floor(steps.length * 0.3)] || 0;        // the quieter steps: while the foot moves, steps aren't jitter
+    const noise = Math.max(0.006 * bh, 2 * jit);
+    // speed over ~0.05 s of real time (frame-to-frame at 60+ fps is mostly jitter), in body heights per real second
+    const sp = (i) => { let j = i + 1; while (j < F.length - 1 && (F[j].t - F[i].t) / k < 0.05) j++; if (j >= F.length) return 0;
+      return Math.hypot(F[j].fa.x - F[i].fa.x, F[j].fa.y - F[i].fa.y) / (((F[j].t - F[i].t) / k) || 1) / bh; };
+    let up = -1; for (let i = 1; i < F.length - 1; i++) if (off[i] > noise + 0.03 * bh && off[i + 1] > noise + 0.03 * bh) { up = i; break; }
     if (up < 0) return {};
-    while (up > 0 && off[up - 1] > noise + 0.012 * bh) up--;          // back up to where it really left the ground
-    // lands: after the foot has moved, the first sample where it's settled (slow for two samples, back near ground level)
+    while (up > 0 && off[up - 1] > noise + 0.02 * bh) up--;          // back up to where it really left the ground
+    // side view: ground level is where the foot sat at the start (lowest on screen); the foot is down when it's back there and still
     const ground = Math.max(...F.slice(0, n0).map(q => q.fa.y));
+    let peak = up; for (let i = up; i < F.length; i++) if (off[i] > off[peak]) peak = i;
     let down = -1;
-    for (let i = up + 2; i < F.length - 1; i++) {
-      const sp = (j) => Math.hypot(F[j + 1].fa.x - F[j].fa.x, F[j + 1].fa.y - F[j].fa.y) / ((F[j + 1].t - F[j].t) / k || 1) / bh; // body heights per real second
-      const nx = i + 1 < F.length - 1 ? sp(i + 1) : 0;      // 6+ body heights a second isn't a foot, it's a tracking glitch: ignore it
-      const settled = sp(i) < 0.35 && (nx < 0.5 || nx > 6);
-      // side view: back down at ground level. Behind the pitcher/plate the stride lands further away, higher on screen: it just has to have gone somewhere
-      if (settled && (sideView ? F[i].fa.y >= ground - 0.05 * bh : off[i] > 0.08 * bh)) { down = i; break; }
+    for (let i = Math.max(up + 2, sideView ? up + 2 : peak); i < F.length - 1; i++) {
+      const settled = sp(i) < 0.35;
+      if (settled && (sideView ? F[i].fa.y >= ground - Math.max(0.015 * bh, noise) : off[i] > 0.08 * bh)) { down = i; break; }
     }
     return { up: F[up].t, down: down >= 0 ? F[down].t : null };
   }
@@ -112,7 +120,7 @@
     const H = S.filter(q => q.hand && q.t < (out.down ?? out.launch ?? tc));
     for (let i = 1; i < H.length - 2; i++) {
       const v = (j) => { const s = speedAt(H, j, q => q.hand); return s ? (s.vx * dirX) * k / bh : 0; };   // body heights per real second, + = back
-      if (v(i) > 0.12 && v(i + 1) > 0.12) { out.load = H[i - 1].t; break; }
+      if (v(i) > 0.25 && v(i + 1) > 0.25) { out.load = H[i - 1].t; break; }      // a slow drift while waiting isn't the load
     }
     if (out.load != null && H.length && out.load <= H[0].t + 1e-6) out.load = null;    // already loading when tracking started: unknown
     // keep the order believable

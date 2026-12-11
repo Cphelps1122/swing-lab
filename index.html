@@ -1583,9 +1583,9 @@ async function traceBat(info,vw,vh,PW,opt={}){
     const d1=Math.abs(Math.atan2(Math.sin(a(q)-a(raw[i-1])),Math.cos(a(q)-a(raw[i-1])))), d2=Math.abs(Math.atan2(Math.sin(a(q)-a(raw[i+1])),Math.cos(a(q)-a(raw[i+1]))));
     return !(d1>2.2&&d2>2.2); });
   let ks=keys; if(ks.length>22){ const every=Math.ceil(ks.length/18); ks=ks.filter((q,i)=> i%every===0 || i===ks.length-1 || Math.abs(q.t-tc)<=2.5*fdt); }
-  // phase timeline: body only (no bat) for up to ~0.6 s before the bat window, so the load and stride are in view
+  // phase timeline: body only (no bat) for up to ~1 s before the bat window, so the load and stride are in view
   if(window.SLPhase && raw.length && !opt.noPreRoll){ try{
-    const pre0=Math.max(0,t0-0.6*k); let pst=Math.max(fdt,(t0-pre0)/14); let ph={x:raw[0].hx,y:raw[0].hy};
+    const pre0=Math.max(0,t0-1.0*k); let pst=Math.max(fdt,(t0-pre0)/18); let ph={x:raw[0].hx,y:raw[0].hy};
     for(let t=t0-pst; t>=pre0-1e-6; t-=pst){ checkAbort(); await seekTo(t); ctx.drawImage(vid,sx,sy,cw,ch,0,0,OW,OH);
       let res; try{ res=pose.detect(cv); }catch{ continue; } const P=(res&&res.landmarks)||[]; let who=null, bd=1e9;
       for(const lm of P){ const lw=lm[15], rw=lm[16]; if(!lw||!rw) continue; const hx=(lw.x+rw.x)/2*OW, hy=(lw.y+rw.y)/2*OH; const d=Math.hypot(hx-ph.x,hy-ph.y); if(d<bd){bd=d;who={lm,hx,hy};} }
