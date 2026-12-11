@@ -75,7 +75,9 @@
 
   // stride foot: when it starts to move (up or forward) and when it lands again
   function stride(S, k, bh, t1, sideView) {
-    const F = S.filter(q => q.fa && q.t <= t1); if (F.length < 5) return {};
+    const F0 = S.filter(q => q.fa && q.t <= t1); if (F0.length < 5) return {};
+    // 3-sample median of the ankle: one frame where tracking grabbed the wrong spot shouldn't count as the foot moving
+    const F = F0.map((q, i) => { const w = F0.slice(Math.max(0, i - 1), i + 2); return { t: q.t, fa: { x: med(w.map(p => p.fa.x)), y: med(w.map(p => p.fa.y)) } }; });
     const n0 = Math.max(3, Math.min(6, Math.floor(F.length / 4)));
     const bx = med(F.slice(0, n0).map(q => q.fa.x)), by = med(F.slice(0, n0).map(q => q.fa.y));
     const off = F.map(q => Math.hypot(q.fa.x - bx, q.fa.y - by));
@@ -88,7 +90,8 @@
     let down = -1;
     for (let i = up + 2; i < F.length - 1; i++) {
       const sp = (j) => Math.hypot(F[j + 1].fa.x - F[j].fa.x, F[j + 1].fa.y - F[j].fa.y) / ((F[j + 1].t - F[j].t) / k || 1) / bh; // body heights per real second
-      const settled = sp(i) < 0.35 && sp(Math.min(i + 1, F.length - 2)) < 0.5;
+      const nx = i + 1 < F.length - 1 ? sp(i + 1) : 0;      // 6+ body heights a second isn't a foot, it's a tracking glitch: ignore it
+      const settled = sp(i) < 0.35 && (nx < 0.5 || nx > 6);
       // side view: back down at ground level. Behind the pitcher/plate the stride lands further away, higher on screen: it just has to have gone somewhere
       if (settled && (sideView ? F[i].fa.y >= ground - 0.05 * bh : off[i] > 0.08 * bh)) { down = i; break; }
     }
@@ -101,6 +104,7 @@
     S = (S || []).filter(q => q && Number.isFinite(q.t)).sort((a, b) => a.t - b.t);
     if (S.length < 6) return null;
     const bh = med(S.map(q => q.bh)); if (!(bh > 10)) return null;
+    S = solid(S, bh); if (S.length < 6) return null;
     const out = { contact: tc, launch: Number.isFinite(launchT) && launchT < tc ? launchT : null, load: null, up: null, down: null };
     const st = stride(S, k, bh, tc, true); out.up = st.up ?? null; out.down = st.down ?? null;
     if (out.down != null && out.down >= tc) out.down = null;
@@ -123,12 +127,16 @@
     S = (S || []).filter(q => q && Number.isFinite(q.t)).sort((a, b) => a.t - b.t);
     if (S.length < 6) return null;
     const bh = med(S.map(q => q.bh)); if (!(bh > 10)) return null;
-    const st = stride(S, k, bh, release + 0.05 * k, false);
+    S = solid(S, bh); if (S.length < 6) return null;
+    const st = stride(S, k, bh, release + 0.1 * k, false);
     const out = { up: st.up ?? null, down: st.down ?? null, release };
-    if (out.down != null && out.down > release + 0.04 * k) out.down = null;
+    if (out.down != null && out.down > release + 0.08 * k) out.down = null;     // windmill: the foot lands right at release
     if (out.up != null && out.up >= release) out.up = null;
     return withTimes(out, k, [["up", "down", "stride"], ["down", "release", "footToRelease"], ["up", "release", "strideToRelease"]]);
   }
+
+  // body tracking sometimes grabs half a body or the wrong person for a frame: leave out samples whose size is way off
+  function solid(S, bh) { return S.filter(q => !Number.isFinite(q.bh) || (q.bh > 0.65 * bh && q.bh < 1.5 * bh)); }
 
   function withTimes(out, k, defs) {
     const tm = {};

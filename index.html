@@ -2580,18 +2580,19 @@ async function pitchPose(R,vw,vh){
   if(!window.SLPhase) return null;
   const pose=await poseModel(); const k=R.k||1, fdt=1/(R.fileFps||30), rel=R.seg[0];
   // behind the pitcher he fills the picture; behind the plate he's small and far away: look in a box around the release point
-  let cw,ch,sx,sy; if(R.view==="plate"){ ch=0.55*vh; cw=Math.min(vw,ch*1.2); sx=rel.x-cw/2; sy=rel.y-0.4*ch; } else { ch=vh; cw=Math.min(vw,vh); sx=rel.x-cw/2; sy=0; }
+  // (behind the plate the batter and catcher are right there too, so the box is kept tight on the pitcher)
+  let cw,ch,sx,sy; if(R.view==="plate"){ ch=0.34*vh; cw=Math.min(vw,ch); sx=rel.x-cw/2; sy=rel.y-0.5*ch; } else { ch=vh; cw=Math.min(vw,vh); sx=rel.x-cw/2; sy=0; }
   sx=Math.max(0,Math.min(vw-cw,sx)); sy=Math.max(0,Math.min(vh-ch,sy));
   const OW=640, OH=Math.round(OW*ch/cw); const cv=document.createElement("canvas"); cv.width=OW; cv.height=OH; const ctx=cv.getContext("2d",{willReadFrequently:true});
   const relC={x:(rel.x-sx)*OW/cw, y:(rel.y-sy)*OH/ch};
-  const a=Math.max(0,rel.t-1.0*k), b=Math.min(vid.duration-0.02,rel.t+0.06*k); const st=Math.max(fdt,(b-a)/30);
+  const a=Math.max(0,rel.t-1.0*k), b=Math.min(vid.duration-0.02,rel.t+0.12*k); const st=Math.max(fdt,(b-a)/30);
   const S=[]; let prev=null;
   for(let t=b; t>=a-1e-6; t-=st){ checkAbort(); await seekTo(t); ctx.drawImage(vid,sx,sy,cw,ch,0,0,OW,OH);
     let res; try{ res=pose.detect(cv); }catch{ continue; } const P=(res&&res.landmarks)||[]; let who=null, bd=1e9;
     for(const lm of P){ const hip=lm[23]&&lm[24]? {x:(lm[23].x+lm[24].x)/2*OW, y:(lm[23].y+lm[24].y)/2*OH} : null; if(!hip) continue;
       // the pitcher: nearest the ball at release, then the same body frame to frame (catcher/umpire/fielders also get found)
       const ref=prev||relC; const d=Math.hypot(hip.x-ref.x,hip.y-ref.y); if(d<bd){ bd=d; who={lm,hip}; } }
-    if(!who || (prev && bd>0.2*OW)) continue; prev=who.hip;
+    if(!who || bd>(prev? 0.2 : 0.3)*OW) continue; prev=who.hip;
     const s_=SLPhase.sample(t,who.lm,OW,OH); if(s_) S.push(s_); }
   if(S.length<6) return null;
   S.sort((p,q)=>p.t-q.t); SLPhase.frontFoot(S,{hand:R.hand||"R"});
