@@ -22,6 +22,12 @@ Side view (first- or third-base side, square to the plate), camera on a tripod, 
 ## Replay player
 Every swing and pitch opens in the replay player: play/pause, speeds 0.1×–2× of real time, one frame back/forward, rewind (plays backwards), fast forward, ±0.25 s, a scrubber with markers, jump to Pitch / Swing start / Contact (Release / Catch for pitches), and Loop the swing. Keys on a laptop: Space, ← →, Shift + ← →, J K L, [ ], C. Swings saved before this player keep working, with speeds measured against the video instead of real time and no markers.
 
+## Phase timeline and ball gap-fill
+- **Hitting:** body tracking marks Load (hands start back), Foot up, Foot down and Swing start before Contact. The replay shows them as colored stretches under the scrubber with how long each took in real time, and each swing saves Stride, Foot down to contact and Load to contact.
+- **Pitching:** body tracking on the pitcher marks Stride (stride foot starts) and Foot down before Release; each pitch saves Stride and Foot down to release.
+- **Ball gap-fill:** where the ball wasn't found for a few frames, the trail is filled in on the ball's own path and drawn thinner and dimmer, so you can tell filled from seen. One stray point far off the ball's path is left out of the exit velo and launch angle fit.
+
 ## Tests (after any change)
 - `node tests/filecheck.js`
+- `node tests/phases.js` (phase timeline and ball gap-fill math)
 - `python3 tests/ui/smoke.py <path to this folder>` (sign-in gate and home screen with Firebase stubbed)

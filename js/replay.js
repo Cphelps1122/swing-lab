@@ -6,12 +6,17 @@
      real   video seconds per real-world second (the overlay is recorded slowed down; 4 = recorded at 1/4 speed)
      step   video seconds per frame of the original clip
      dur    video length in seconds (MediaRecorder WebM files can report no duration)
-     marks  [{t, label, kind}]  kind: "pitch" | "swing" | "contact" | "catch" | "full"   (t in video seconds)
+     marks  [{t, label, kind}]  kind: "pitch" | "load" | "stride" | "plant" | "swing" | "contact" | "release" | "catch" | "full"   (t in video seconds)
+            load/stride/plant/swing/contact/release also draw the phase strip: colored stretches under the scrubber
+            with how long each part of the swing or delivery took in real time
      loop   [a, b]  the part to loop (video seconds)
 */
 (function () {
   const SPEEDS = [0.1, 0.25, 0.5, 1, 2];
-  const COL = { pitch: "#e8c800", swing: "#ff4fd8", contact: "#22b24c", release: "#e8c800", catch: "#22b24c", full: "#8aa0b8" };
+  const COL = { pitch: "#e8c800", load: "#4fb3ff", stride: "#ff9f1c", plant: "#ff6b3d", swing: "#ff4fd8", contact: "#22b24c", release: "#e8c800", catch: "#22b24c", full: "#8aa0b8" };
+  // phase strip: each stretch is named for where it starts and runs to the next phase mark
+  const PH = { load: "Load", stride: "Stride", plant: "Foot down", swing: "Swing" };
+  const PH_END = { contact: 1, release: 1 };
   const ICON = {
     back1s: '<path d="M11 6v12l-8.5-6zM20 6v12l-8.5-6z"/>',
     rev: '<path d="M17 5v14L6 12z"/>',
@@ -49,6 +54,12 @@
 .slr-keys svg{width:22px;height:22px;fill:currentColor}
 .slr-keys span{font-size:10.5px;opacity:.75;line-height:1.2}
 .slr button.on{outline:2px solid #e8c800;outline-offset:-2px}
+.slr-ph{position:relative;height:8px;margin:-6px 0 2px}
+.slr-ph i{position:absolute;top:0;height:8px;border-radius:2px;opacity:.85}
+.slr-tm{display:flex;gap:6px 12px;flex-wrap:wrap;margin-top:4px;font-size:12.5px}
+.slr-tm span{display:inline-flex;align-items:center;gap:5px;white-space:nowrap}
+.slr-tm span::before{content:"";width:9px;height:9px;border-radius:2px;background:var(--c)}
+.slr-tm b{font-variant-numeric:tabular-nums}
 .slr-row{display:flex;gap:6px;flex-wrap:wrap;margin-top:7px;align-items:center}
 .slr-row .lab{font-size:12.5px;opacity:.7;margin-right:2px}
 .slr-row button{padding:0 11px;font-size:14px;font-weight:600}
@@ -85,6 +96,13 @@
     rail.append(tr, lp, fi);
     const mkEls = marks.map(m => { const e = h("div", "mk"); e.style.background = COL[m.kind] || "#fff"; e.title = m.label; rail.append(e); return e; });
     rail.append(kn);
+    // phase strip: stretches between phase marks (Load → Stride → Foot down → Swing → Contact; pitching Stride → Foot down → Release)
+    const phm = marks.filter(m => PH[m.kind] || PH_END[m.kind]).sort((a, b) => a.t - b.t);
+    const phSeg = []; for (let i = 0; i < phm.length - 1; i++) if (PH[phm[i].kind] && phm[i + 1].t > phm[i].t) phSeg.push({ a: phm[i], b: phm[i + 1] });
+    const phStrip = h("div", "slr-ph"), phTimes = h("div", "slr-tm");
+    const phEls = phSeg.map(sg => { const e = h("i"); e.style.background = COL[sg.a.kind]; e.title = PH[sg.a.kind]; phStrip.append(e);
+      const sec = (sg.b.t - sg.a.t) / (known ? REAL : 1); const lab = h("span"); lab.style.setProperty("--c", COL[sg.a.kind]);
+      lab.append(PH[sg.a.kind] + (sg.a.kind === "plant" ? " → " + sg.b.label.toLowerCase() : "") + " ", h("b", null, sec.toFixed(2) + " s" + (known ? "" : " video"))); phTimes.append(lab); return e; });
 
     const keys = h("div", "slr-keys"); const B = {};
     const keyDefs = [["back1s", known ? "−0.25 s" : "−1 s"], ["rev", "Rewind"], ["stepB", "−1 frame"], ["play", "Play"], ["stepF", "+1 frame"], ["ffw", "Fast fwd"], ["fwd1s", known ? "+0.25 s" : "+1 s"]];
@@ -97,7 +115,7 @@
     for (const m of marks) jump(m.label, () => seek(m.t));
     let loopBtn = null;
     if (loopAB) { loopBtn = jump(opts.loopLabel || "Loop the swing", () => toggleLoop()); loopBtn.setAttribute("aria-pressed", "false"); }
-    deck.append(time, rail, keys, spRow, jRow);
+    deck.append(time, rail); if (phSeg.length) deck.append(phStrip, phTimes); deck.append(keys, spRow, jRow);
     root.append(screen, deck);
 
     // ---- state
@@ -179,6 +197,7 @@
     function place() {
       const d = dur(); if (!d) return;
       marks.forEach((m, i) => { mkEls[i].style.left = (m.t / d * 100) + "%"; });
+      phSeg.forEach((sg, i) => { phEls[i].style.left = (sg.a.t / d * 100) + "%"; phEls[i].style.width = ((sg.b.t - sg.a.t) / d * 100) + "%"; });
       if (loopAB) { lp.style.left = (loopAB[0] / d * 100) + "%"; lp.style.width = ((loopAB[1] - loopAB[0]) / d * 100) + "%"; }
       tEnd.textContent = (known ? d / REAL : d).toFixed(2) + " s";
     }

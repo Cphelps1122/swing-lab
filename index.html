@@ -8,6 +8,7 @@
 <script src="js/store.js"></script>
 <script src="js/physics.js"></script>
 <script src="js/replay.js"></script>
+<script src="js/phases.js"></script>
 <meta name="claude:viewport-fit-sides" content="cover">
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@500&family=IBM+Plex+Sans:wght@400;500;600&family=Saira+Condensed:wght@600;700&display=swap">
@@ -739,6 +740,10 @@ function statsBlock(s){
   if (s.batSpeed) add("Bat speed at contact", fmt(s.batSpeed)+" mph", "");
   if (s.pitch) add("Pitch", fmt(s.pitch)+" mph", s.scaleSource||"");
   if (s.l2c) add("Hands to contact", fmt(s.l2c,2)+" s", "from the bat trace");
+  const tm=s.tm||{};
+  if (tm.stride) add("Stride", fmt(tm.stride,2)+" s", "foot up to foot down");
+  if (tm.footToContact) add("Foot down to contact", fmt(tm.footToContact,2)+" s", "");
+  if (tm.loadToContact) add("Load to contact", fmt(tm.loadToContact,2)+" s", "whole swing");
   return wrap;
 }
 
@@ -1529,7 +1534,7 @@ async function traceBat(info,vw,vh,PW,opt={}){
   const cv=document.createElement("canvas"); cv.width=OW; cv.height=OH; const ctx=cv.getContext("2d",{willReadFrequently:true});
   const batLen=(isBB()? 2.75 : 2.7)*ftPx*cs;          // ~33 in bat, in crop pixels
   const cx=(contact.x*s-sx)*cs, cy=(contact.y*s-sy)*cs;
-  const raw=[], SC=[]; let prevH=null, prevD=null;
+  const raw=[], SC=[], posePts=[]; let prevH=null, prevD=null;
   for(let i=0;i<times.length;i++){ checkAbort();
     await seekTo(times[i]); ctx.drawImage(vid,sx,sy,cw,ch,0,0,OW,OH);
     let res; try{ res=pose.detect(cv); }catch{ continue; }
@@ -1540,6 +1545,7 @@ async function traceBat(info,vw,vh,PW,opt={}){
       const d=Math.hypot(hx-cx,hy-cy)+(prevH? 0.7*Math.hypot(hx-prevH.x,hy-prevH.y):0); if(d<bd){bd=d;who={lm,hx,hy};} }
     if(!who) continue;
     const {lm,hx,hy}=who; prevH={x:hx,y:hy};
+    if(window.SLPhase){ const ps=SLPhase.sample(times[i],lm,OW,OH); if(ps) posePts.push(ps); }
     const d=ctx.getImageData(0,0,OW,OH).data;
     const hip={x:(lm[23].x+lm[24].x)/2*OW, y:(lm[23].y+lm[24].y)/2*OH};
     const near=Math.abs(times[i]-tc)<0.06*k; SC.push(batScores(d,prevD,OW,OH,hx,hy,batLen,hip,near? -Math.sign(pitchDirX||0):0)); prevD=d;
@@ -1577,7 +1583,17 @@ async function traceBat(info,vw,vh,PW,opt={}){
     const d1=Math.abs(Math.atan2(Math.sin(a(q)-a(raw[i-1])),Math.cos(a(q)-a(raw[i-1])))), d2=Math.abs(Math.atan2(Math.sin(a(q)-a(raw[i+1])),Math.cos(a(q)-a(raw[i+1]))));
     return !(d1>2.2&&d2>2.2); });
   let ks=keys; if(ks.length>22){ const every=Math.ceil(ks.length/18); ks=ks.filter((q,i)=> i%every===0 || i===ks.length-1 || Math.abs(q.t-tc)<=2.5*fdt); }
-  return {keys:ks, allKeys:keys, launchT, crop:{sx,sy,cw,ch}};
+  // phase timeline: body only (no bat) for up to ~0.6 s before the bat window, so the load and stride are in view
+  if(window.SLPhase && raw.length && !opt.noPreRoll){ try{
+    const pre0=Math.max(0,t0-0.6*k); let pst=Math.max(fdt,(t0-pre0)/14); let ph={x:raw[0].hx,y:raw[0].hy};
+    for(let t=t0-pst; t>=pre0-1e-6; t-=pst){ checkAbort(); await seekTo(t); ctx.drawImage(vid,sx,sy,cw,ch,0,0,OW,OH);
+      let res; try{ res=pose.detect(cv); }catch{ continue; } const P=(res&&res.landmarks)||[]; let who=null, bd=1e9;
+      for(const lm of P){ const lw=lm[15], rw=lm[16]; if(!lw||!rw) continue; const hx=(lw.x+rw.x)/2*OW, hy=(lw.y+rw.y)/2*OH; const d=Math.hypot(hx-ph.x,hy-ph.y); if(d<bd){bd=d;who={lm,hx,hy};} }
+      if(!who || bd>0.25*OW) continue; ph={x:who.hx,y:who.hy}; const s_=SLPhase.sample(t,who.lm,OW,OH); if(s_) posePts.push(s_);
+      prog(0.68,"Reading the load and stride…"); }
+  }catch(e){ if(JOB.abort) throw e; } }
+  posePts.sort((a,b)=>a.t-b.t);
+  return {keys:ks, allKeys:keys, launchT, crop:{sx,sy,cw,ch}, pose:posePts};
 }
 
 /* ================================================================== SPLINES */
@@ -1631,10 +1647,15 @@ function drawOverlay(g,A,t,final,W,H,sc,opt={}){
   if(opt.batOnly){ g.restore(); return; }
   // --- pitch trail
   if(A.pitchPts && A.pitchPts.length>1){ const fade= final?0.35 : t<A.tc?1:Math.max(0,1-(t-A.tc)/(0.25*A.k));
-    if(fade>0){ g.strokeStyle=COL.pitch.replace("A",String(0.85*fade)); g.lineWidth=2.5*U; g.beginPath(); let n=0; for(const p of A.pitchPts){ if(!final && p.t>t) break; n++?g.lineTo(X(p),Y(p)):g.moveTo(X(p),Y(p)); } if(!final&&t>=A.tc) g.lineTo(A.contact.x*sc,A.contact.y*sc); g.stroke(); } }
+    if(fade>0){ const PP=(A.pitchFill&&A.pitchFill.length>1)? A.pitchFill : A.pitchPts; g.lineWidth=2.5*U;
+      for(let i=1;i<PP.length;i++){ const p=PP[i], q=PP[i-1]; if(!final && p.t>t) break; const dim=(p.f||q.f)? 0.45 : 1;
+        g.strokeStyle=COL.pitch.replace("A",String(0.85*fade*dim)); g.setLineDash(dim<1?[5*U,5*U]:[]); g.beginPath(); g.moveTo(X(q),Y(q)); g.lineTo(X(p),Y(p)); g.stroke(); }
+      g.setLineDash([]);
+      if(!final&&t>=A.tc){ const L=PP[PP.length-1]; g.strokeStyle=COL.pitch.replace("A",String(0.85*fade)); g.beginPath(); g.moveTo(X(L),Y(L)); g.lineTo(A.contact.x*sc,A.contact.y*sc); g.stroke(); } } }
   // --- ball trail
-  if(t>=A.tc || final){ const pts=[{t:A.tc,...A.contact}, ...A.hitPts.filter(p=>final||p.t<=t)];
-    for(const pass of [0,1]){ for(let i=1;i<pts.length;i++){ const u=i/Math.max(1,pts.length-1); const c=mix(COL.ball0,COL.ball1,u); g.strokeStyle=rgb(c,pass?1:0.4); g.lineWidth=(pass?4:14)*U; g.shadowColor=pass?"transparent":rgb(c,1); g.shadowBlur=pass?0:16*U; g.beginPath(); g.moveTo(X(pts[i-1]),Y(pts[i-1])); g.lineTo(X(pts[i]),Y(pts[i])); g.stroke(); } }
+  if(t>=A.tc || final){ const src=(A.hitFill&&A.hitFill.length>1)? A.hitFill.slice(1) : A.hitPts; const pts=[{t:A.tc,...A.contact}, ...src.filter(p=>final||p.t<=t)];
+    // filled-in stretches (ball not found on those frames) are thinner and dimmer, with no glow
+    for(const pass of [0,1]){ for(let i=1;i<pts.length;i++){ const fill=!!(pts[i].f||pts[i-1].f); if(fill&&!pass) continue; const u=i/Math.max(1,pts.length-1); const c=mix(COL.ball0,COL.ball1,u); g.strokeStyle=rgb(c,pass?(fill?0.5:1):0.4); g.lineWidth=(pass?(fill?2.5:4):14)*U; g.shadowColor=pass?"transparent":rgb(c,1); g.shadowBlur=pass?0:16*U; g.beginPath(); g.moveTo(X(pts[i-1]),Y(pts[i-1])); g.lineTo(X(pts[i]),Y(pts[i])); g.stroke(); } }
     g.shadowBlur=0;
     if(!final){ const L=pts[pts.length-1]; if(t-L.t<0.05*A.k){ g.strokeStyle="#fff"; g.lineWidth=2.5*U; g.beginPath(); g.arc(X(L),Y(L),11*U,0,7); g.stroke(); } }
     // markers
@@ -1691,7 +1712,8 @@ async function renderVideo(A,vw,vh,PW){
   const mime=pickMime(); if(!mime||!cv.captureStream) throw new Error("This browser can't record video.");
   const stream=cv.captureStream(30); const rec=new MediaRecorder(stream,{mimeType:mime, videoBitsPerSecond:4_000_000});
   const chunks=[]; rec.ondataavailable=(e)=>{ if(e.data&&e.data.size) chunks.push(e.data); };
-  const t0=Math.max(0,A.tc-0.9*A.k), t1=Math.min(vid.duration-0.02, Math.max(A.tc+1.2*A.k, (A.hitPts.length?A.hitPts[A.hitPts.length-1].t:A.tc)+0.25*A.k));
+  const ph0=A.phase? Math.min(...["load","up","down"].map(x=>A.phase[x]).filter(Number.isFinite)) : Infinity;   // start early enough to show the load
+  const t0=Math.max(0,Math.min(A.tc-0.9*A.k, ph0-0.1*A.k)), t1=Math.min(vid.duration-0.02, Math.max(A.tc+1.2*A.k, (A.hitPts.length?A.hitPts[A.hitPts.length-1].t:A.tc)+0.25*A.k));
   const rate=Math.min(1,0.25*A.k);
   const prev=$("#previewCanvas"); prev.width=OW/2; prev.height=OH/2; const pg=prev.getContext("2d");
   let curT=t0;
@@ -1723,6 +1745,9 @@ async function renderVideo(A,vw,vh,PW){
   await new Promise(res=>{ rec.onstop=res; rec.stop(); });
   const play=playMeta(tmap,A.k,fdt,(performance.now()-recStart)/1000,holdAt,[
     A.pitchPts&&A.pitchPts.length? {t:A.pitchPts[0].t,label:"Pitch",kind:"pitch"}:null,
+    A.phase&&A.phase.load!=null? {t:A.phase.load,label:"Load",kind:"load"}:null,
+    A.phase&&A.phase.up!=null? {t:A.phase.up,label:"Foot up",kind:"stride"}:null,
+    A.phase&&A.phase.down!=null? {t:A.phase.down,label:"Foot down",kind:"plant"}:null,
     A.bat&&Number.isFinite(A.bat.tl)? {t:A.bat.tl,label:"Swing start",kind:"swing"}:null,
     {t:A.tc,label:"Contact",kind:"contact"}],
     [A.bat&&Number.isFinite(A.bat.tl)? A.bat.tl-0.12*A.k : A.tc-0.35*A.k, A.tc+0.35*A.k]);
@@ -1915,7 +1940,8 @@ async function analyze(file,opts){
     let cut=seq.length; const maxN0=Math.max(3, Math.round(0.05/fdtUse)+1);
     if(seq.length>3 && seq[2].y>seq[0].y+1){ const r0=(seq[2].y-seq[0].y)/((seq[2].t-seq[0].t)||1);
       for(let i=1;i<seq.length-1 && i<4*maxN0+3;i++){ const ri=(seq[i+1].y-seq[i].y)/((seq[i+1].t-seq[i].t)||1); if(ri<0.35*r0){ cut=i+1; if(seq[i+1].y < seq[i].y-0.5) cut=i+1; break; } } }
-    const fitHit=(kk)=>{ const mN=Math.max(3, Math.round(0.05*kk/fdtUse)+1); const hs=seq.slice(0, Math.max(2, Math.min(cut, mN)));
+    const fitHit=(kk)=>{ const mN=Math.max(3, Math.round(0.05*kk/fdtUse)+1); let hs=seq.slice(0, Math.max(2, Math.min(cut, mN)));
+      if(window.SLPhase && hs.length>=5) hs=SLPhase.dropOutliers(hs,3);      // one stray blob shouldn't bend the exit velo or launch angle
       const fx=polyfit(hs.map(p=>p.t),hs.map(p=>p.x),1), fy=polyfit(hs.map(p=>p.t),hs.map(p=>p.y),1); return {hvx:fx.c[0],hvy:fy.c[0],n:hs.length}; };
     let {hvx,hvy,n:nFit}= noHit? {hvx:0,hvy:0,n:0} : fitHit(1); let hitPx=Math.hypot(hvx,hvy);
     if(gapFrames>1.6 && pitchPts.length>=2){ // contact where the pitch path and the hit path meet
@@ -1954,6 +1980,8 @@ async function analyze(file,opts){
     const result=resultOf(la);
     let carry=null, apex=null, hang=null; if(la>=5){ const fl=flight(ev,la,2.8); carry=fl.dist; apex=fl.apex; hang=fl.hang; }
     const A={tc,k,contact,hitPts,pitchPts,ev,la,result,carry,apex,hang,pitch:pitchMph,bounce,bounceFt,scale,scaleSource,fdt:fdtUse,flags};
+    // gap-fill for the drawn trails: frames where the ball wasn't found get points on its own path ({f:1}, drawn dimmer)
+    if(window.SLPhase){ try{ A.hitFill=SLPhase.gapFill([{t:tc,x:contact.x,y:contact.y}, ...hitPts.filter(p=>p.t>tc+1e-6)]); A.pitchFill=SLPhase.gapFill(pitchPts); }catch(e){ console.warn("gap fill",e); } }
     if(noHit){ A.ev=null; A.la=null; A.result="No batted ball"; A.hitPts=[]; A.bounce=null; A.bounceFt=null; A.carry=null; A.noHit=true; flags.push("No batted ball was seen after this pitch (a miss, a foul tip, or a ball straight into the dirt), so there\u2019s no exit velo. Bat path and bat speed are still measured."); }
     window.__dbg={costMs,seq:seq.slice(0,8).map(q=>[+q.t.toFixed(4),Math.round(q.x*10)/10,Math.round(q.y*10)/10]),cut,p1:window.__p1,dense:window.__dense,fileFps,scanRate,shaky:frames.filter(f=>f.shaky).length,PW,fdt:fdtUse,nFrames:frames.length,diam,k,scale,pitchPx,hitPx,hvx,hvy,tc,contact,good:goodUse.map(g=>({n:g.pts.length,t0:+g.t0.toFixed(3),t1:+g.t1.toFixed(3),sp:Math.round(g.speed),x0:Math.round(g.pts[0].x),y0:Math.round(g.pts[0].y),x1:Math.round(g.pts[g.pts.length-1].x),y1:Math.round(g.pts[g.pts.length-1].y)})),pitch:pitchPts.map(p=>[+p.t.toFixed(3),Math.round(p.x),Math.round(p.y)]),hit:hitPts.map(p=>[+p.t.toFixed(3),Math.round(p.x),Math.round(p.y)]),nFit};
     step("measure","done");
@@ -1964,7 +1992,8 @@ async function analyze(file,opts){
         try{ B=await traceBat(bi,vw,vh,PW); } catch(e1){ throw e1; }
         if(B.keys.length>=5){ const tipD=catmull(B.keys.map(q=>({t:q.t,x:q.tip.x,y:q.tip.y})),10), knobD=catmull(B.keys.map(q=>({t:q.t,x:q.knob.x,y:q.knob.y})),10);
           const t0=B.keys[0].t, t1=B.keys[B.keys.length-1].t; const tl=B.launchT && B.launchT<tc ? B.launchT : tc-0.15*k;
-          A.bat={keys:B.keys,tip:tipD,knob:knobD,t0,t1,tl,tc,crop:B.crop}; A.l2c=(tc-tl)/k; A.batSpeed=batSpeedOf(B.allKeys||B.keys,tc,k,scale); window.__rawBat=A.batSpeed; if(!(A.batSpeed>15&&A.batSpeed<(isBB()?95:85))){ flags.push("Bat speed couldn\u2019t be read reliably on this clip, so it was left out."); A.batSpeed=null; if(window.__batSource==="estimate"){ A.bat=null; flags.push("The bat couldn\u2019t be followed clearly on this clip, so the bat path was left off."); } } if(!(A.l2c>0.08&&A.l2c<0.4)){ A.l2c=null; } step("bat","done"); }
+          A.bat={keys:B.keys,tip:tipD,knob:knobD,t0,t1,tl,tc,crop:B.crop}; A.l2c=(tc-tl)/k;
+          try{ if(window.SLPhase && B.pose && B.pose.length>=6){ SLPhase.frontFoot(B.pose,{dirX:pdir[0]}); const ph=SLPhase.hit(B.pose,{tc,launchT:B.launchT&&B.launchT<tc?B.launchT:null,k,dirX:pdir[0]}); if(ph){ A.phase=ph.at; A.tm=ph.tm; } } }catch(e){ console.warn("phases",e); } A.batSpeed=batSpeedOf(B.allKeys||B.keys,tc,k,scale); window.__rawBat=A.batSpeed; if(!(A.batSpeed>15&&A.batSpeed<(isBB()?95:85))){ flags.push("Bat speed couldn\u2019t be read reliably on this clip, so it was left out."); A.batSpeed=null; if(window.__batSource==="estimate"){ A.bat=null; flags.push("The bat couldn\u2019t be followed clearly on this clip, so the bat path was left off."); } } if(!(A.l2c>0.08&&A.l2c<0.4)){ A.l2c=null; } step("bat","done"); }
         else { flags.push("Body tracking couldn't place the bat in enough frames, so the bat path was skipped."); step("bat","skip"); }
       }catch(e){ if(JOB.abort) throw e; const code=e&&e.code; flags.push("Bat tracing was skipped ("+(code||e.message||"error")+"). Check your connection the first time; the body-tracking model downloads once."); step("bat","skip"); }
     } else step("bat","skip");
@@ -1998,7 +2027,7 @@ async function analyzeAndSave(file,batter,note,sessionId,opts){
   const {A,out}=res;
   const rec={ sport:SPORT, batter, note, sessionId:sessionId||null, createdAt:new Date().toISOString(), by:S.myId||null, source:"phone", clip:file.name.slice(0,120),
     pitchRel:A.pitchRel?round(A.pitchRel,1):null, wx:A.wx||null, spinEst:A.spinEst||null, ev:round(A.ev,1), la:round(A.la,1), result:A.result, carry:A.carry?round(A.carry,0):null, apex:A.apex?round(A.apex,1):null, hang:A.hang?round(A.hang,2):null,
-    bounceFt:A.bounceFt!=null?round(A.bounceFt,1):null, pitch:A.pitch?round(A.pitch,1):null, l2c:A.l2c?round(A.l2c,3):null, batSpeed:A.batSpeed?round(A.batSpeed,1):null,
+    bounceFt:A.bounceFt!=null?round(A.bounceFt,1):null, pitch:A.pitch?round(A.pitch,1):null, l2c:A.l2c?round(A.l2c,3):null, batSpeed:A.batSpeed?round(A.batSpeed,1):null, tm:A.tm&&Object.keys(A.tm).length?A.tm:null,
     evRange:A.ev!=null?`${Math.round(A.ev*0.9)}–${Math.round(A.ev*1.1)} mph`:null, scaleSource:A.scaleSource, slowFactor:A.k, flags:A.flags, mime:out.mime, batPath:!!A.bat, play:out.play||null };
   let saved=false, saveMsg="";
   step("save","on"); prog(0.95,"Saving to the library…");
@@ -2538,11 +2567,35 @@ async function pAnalyze(file,opts){
     if(realFps<100) flags.push("This clip isn't Slo-Mo, so velocity and movement are rough and spin can't be read. Film in 240 fps Slo-Mo.");
     if(R.res>3) flags.push("The ball's path was bumpy, so movement numbers are rough.");
     if(R.hfov<20||R.hfov>100) flags.push("The size of the ball didn't add up with the pitching distance; check the camera spot setting.");
+    try{ pprog(0.7,"Reading the stride…"); const ph=await pitchPose(R,vw,vh); if(ph){ R.phase=ph.at; R.tm=ph.tm; } }catch(e){ if(JOB.abort) throw e; console.warn("pitch phases",e); }
     pstep("measure","done"); pstep("render","on"); pprog(0.72,"Drawing the pitch tracer video…");
     try{ await document.fonts.ready; }catch{}
     const out=await pRender(R);
     pstep("render","done"); R.flags=flags; return {R,out};
   } finally { JOB.running=false; try{ vid.pause(); }catch{} }
+}
+
+/* ---------- delivery phases: the pitcher's stride foot from body tracking, release from the ball */
+async function pitchPose(R,vw,vh){
+  if(!window.SLPhase) return null;
+  const pose=await poseModel(); const k=R.k||1, fdt=1/(R.fileFps||30), rel=R.seg[0];
+  // behind the pitcher he fills the picture; behind the plate he's small and far away: look in a box around the release point
+  let cw,ch,sx,sy; if(R.view==="plate"){ ch=0.55*vh; cw=Math.min(vw,ch*1.2); sx=rel.x-cw/2; sy=rel.y-0.4*ch; } else { ch=vh; cw=Math.min(vw,vh); sx=rel.x-cw/2; sy=0; }
+  sx=Math.max(0,Math.min(vw-cw,sx)); sy=Math.max(0,Math.min(vh-ch,sy));
+  const OW=640, OH=Math.round(OW*ch/cw); const cv=document.createElement("canvas"); cv.width=OW; cv.height=OH; const ctx=cv.getContext("2d",{willReadFrequently:true});
+  const relC={x:(rel.x-sx)*OW/cw, y:(rel.y-sy)*OH/ch};
+  const a=Math.max(0,rel.t-1.0*k), b=Math.min(vid.duration-0.02,rel.t+0.06*k); const st=Math.max(fdt,(b-a)/30);
+  const S=[]; let prev=null;
+  for(let t=b; t>=a-1e-6; t-=st){ checkAbort(); await seekTo(t); ctx.drawImage(vid,sx,sy,cw,ch,0,0,OW,OH);
+    let res; try{ res=pose.detect(cv); }catch{ continue; } const P=(res&&res.landmarks)||[]; let who=null, bd=1e9;
+    for(const lm of P){ const hip=lm[23]&&lm[24]? {x:(lm[23].x+lm[24].x)/2*OW, y:(lm[23].y+lm[24].y)/2*OH} : null; if(!hip) continue;
+      // the pitcher: nearest the ball at release, then the same body frame to frame (catcher/umpire/fielders also get found)
+      const ref=prev||relC; const d=Math.hypot(hip.x-ref.x,hip.y-ref.y); if(d<bd){ bd=d; who={lm,hip}; } }
+    if(!who || (prev && bd>0.2*OW)) continue; prev=who.hip;
+    const s_=SLPhase.sample(t,who.lm,OW,OH); if(s_) S.push(s_); }
+  if(S.length<6) return null;
+  S.sort((p,q)=>p.t-q.t); SLPhase.frontFoot(S,{hand:R.hand||"R"});
+  return SLPhase.pitch(S,{release:rel.t,k});
 }
 
 /* ---------- tracer video */
@@ -2567,8 +2620,9 @@ async function pRender(R){
   const cv=document.createElement("canvas"); cv.width=OW; cv.height=OH; const g=cv.getContext("2d");
   const mime=pickMime(); if(!mime||!cv.captureStream) throw new Error("This browser can't record video.");
   const stream=cv.captureStream(30); const rec=new MediaRecorder(stream,{mimeType:mime,videoBitsPerSecond:4_000_000}); const chunks=[]; rec.ondataavailable=(e)=>{ if(e.data&&e.data.size) chunks.push(e.data); };
-  const seg=R.seg, tr0=seg[0].t, tr1=seg[seg.length-1].t; const t0=Math.max(0,tr0-0.3*R.k), t1=Math.min(vid.duration-0.02,tr1+0.35*R.k);
+  const seg=R.seg, tr0=seg[0].t, tr1=seg[seg.length-1].t; const ph0=R.phase&&Number.isFinite(R.phase.up)? R.phase.up : Infinity; const t0=Math.max(0,Math.min(tr0-0.3*R.k, ph0-0.1*R.k)), t1=Math.min(vid.duration-0.02,tr1+0.35*R.k);
   const ghost=seg.map((p,i)=>pNoSpin(R,i)); const U=OH/720;
+  const segF=(window.SLPhase? SLPhase.gapFill(seg) : seg);     // frames where the ball wasn't found: filled on its path, drawn dimmer
   const prev=$("#pPreview"); prev.width=OW/2; prev.height=OH/2; const pg=prev.getContext("2d");
   const paint=(t,final)=>{ g.drawImage(vid,0,0,OW,OH);
     const upto= final? seg.length : seg.findIndex(p=>p.t>t); const n= upto<0? seg.length : upto;
@@ -2576,7 +2630,7 @@ async function pRender(R){
       // no-spin path (dashed) and the real path (yellow tracer)
       g.setLineDash([8*U,8*U]); g.strokeStyle="rgba(255,255,255,.75)"; g.lineWidth=2.5*U; g.beginPath(); for(let i=0;i<n;i++){ const q=ghost[i]; i?g.lineTo(q.x*sc,q.y*sc):g.moveTo(q.x*sc,q.y*sc); } g.stroke(); g.setLineDash([]);
       g.strokeStyle="rgba(0,0,0,.45)"; g.lineWidth=7*U; g.beginPath(); for(let i=0;i<n;i++){ const p=seg[i]; i?g.lineTo(p.x*sc,p.y*sc):g.moveTo(p.x*sc,p.y*sc); } g.stroke();
-      g.strokeStyle="rgb(255,235,60)"; g.lineWidth=3.5*U; g.beginPath(); for(let i=0;i<n;i++){ const p=seg[i]; i?g.lineTo(p.x*sc,p.y*sc):g.moveTo(p.x*sc,p.y*sc); } g.stroke(); }
+      const tEnd=seg[n-1].t; for(let i=1;i<segF.length && segF[i].t<=tEnd+1e-6;i++){ const p=segF[i], q=segF[i-1], dim=p.f||q.f; g.strokeStyle=dim?"rgba(255,235,60,.5)":"rgb(255,235,60)"; g.lineWidth=(dim?2.5:3.5)*U; g.beginPath(); g.moveTo(q.x*sc,q.y*sc); g.lineTo(p.x*sc,p.y*sc); g.stroke(); } }
     if(final){ const a=seg[seg.length-1], q=ghost[ghost.length-1]; g.strokeStyle="#fff"; g.lineWidth=2*U; g.beginPath(); g.arc(a.x*sc,a.y*sc,Math.max(6*U,a.d*sc*0.6),0,7); g.stroke();
       g.fillStyle="rgba(255,255,255,.8)"; g.beginPath(); g.arc(q.x*sc,q.y*sc,4*U,0,7); g.fill();
       const lx=Math.min(OW-150*U, Math.max(8*U, q.x*sc+10*U)), ly=Math.max(20*U, q.y*sc-8*U); g.font=`600 ${13*U}px "IBM Plex Sans",sans-serif`; g.fillStyle="rgba(8,12,20,.75)"; const tw=g.measureText("NO-SPIN PATH").width; roundRect(g,lx,ly-15*U,tw+14*U,21*U,5*U); g.fill(); g.fillStyle="#fff"; g.fillText("NO-SPIN PATH",lx+7*U,ly); }
@@ -2590,7 +2644,7 @@ async function pRender(R){
   const poster=await new Promise(r=>{ const p=document.createElement("canvas"); p.width=960; p.height=Math.round(960*OH/OW); p.getContext("2d").drawImage(cv,0,0,p.width,p.height); p.toBlob(r,"image/jpeg",0.85); });
   const holdEnd=performance.now()+3200; await new Promise(res=>{ const iv=setInterval(()=>{ paint(tr1,true); if(performance.now()>holdEnd){ clearInterval(iv); res(); } },66); });
   await new Promise(res=>{ rec.onstop=res; rec.stop(); });
-  const play=playMeta(tmap,R.k,1/(R.fileFps||30),(performance.now()-recStart)/1000,holdAt,[{t:tr0,label:"Release",kind:"release"},{t:tr1,label:"Catch",kind:"catch"}],[tr0-0.08*R.k,tr1+0.08*R.k]);
+  const play=playMeta(tmap,R.k,1/(R.fileFps||30),(performance.now()-recStart)/1000,holdAt,[R.phase&&R.phase.up!=null?{t:R.phase.up,label:"Stride",kind:"stride"}:null, R.phase&&R.phase.down!=null?{t:R.phase.down,label:"Foot down",kind:"plant"}:null, {t:tr0,label:"Release",kind:"release"},{t:tr1,label:"Catch",kind:"catch"}],[tr0-0.08*R.k,tr1+0.08*R.k]);
   const type=mime.split(";")[0]; return {blob:new Blob(chunks,{type}), poster, mime:type, play}; }
 
 /* ---------- add-pitch sheet */
@@ -2629,7 +2683,7 @@ async function pAnalyzeAndSave(file,meta,opts){
   const {R,out}=await pAnalyze(file,{...opts,hand:meta.hand});
   const rec={ sport:SPORT, pitcher:meta.pitcher, hand:meta.hand, type:meta.type, note:meta.note, sessionId:meta.sessionId||null, createdAt:new Date().toISOString(), by:S.myId||null, source:"phone", clip:file.name.slice(0,120),
     view:R.view, velo:round(R.v0,1), veloPlate:round(R.vplate,1), ivb:round(R.ivb,1), hbArm:round(meta.hand==="L"? R.hbCR : -R.hbCR,1), hbCatcherRight:round(R.hbCR,1),
-    spin:R.rpm? Math.round(R.rpm) : null, spinConf:round(R.spinConf,2), flight:round(R.T,3), releaseAt:round(R.seg[0].t,3), catchAt:round(R.seg[R.seg.length-1].t,3), relFt:R.relFt, slowFactor:R.k, fps:R.fileFps, knownVelo:opts.known||null, flags:R.flags, mime:out.mime, play:out.play||null };
+    spin:R.rpm? Math.round(R.rpm) : null, spinConf:round(R.spinConf,2), flight:round(R.T,3), releaseAt:round(R.seg[0].t,3), catchAt:round(R.seg[R.seg.length-1].t,3), relFt:R.relFt, slowFactor:R.k, fps:R.fileFps, knownVelo:opts.known||null, tm:R.tm&&Object.keys(R.tm).length?R.tm:null, flags:R.flags, mime:out.mime, play:out.play||null };
   R.hand=meta.hand;
   let saved=false, saveMsg=""; pstep("save","on"); pprog(0.95,"Saving to the library…");
   if(S.db&&S.assets){ try{ const up=await S.assets.upload(out.blob,{type:out.mime}); rec.videoId=up.id; if(out.poster){ try{ const pu=await S.assets.upload(out.poster,{type:"image/jpeg"}); rec.posterId=pu.id; }catch{} }
@@ -2680,6 +2734,9 @@ function pStatsBlock(s){
   add("Vertical break",sgnIn(s.ivb), s.ivb==null?"":(s.ivb>=0?"rise vs. no spin":"drop vs. no spin"));
   add("Horizontal break",s.hbArm==null?"—":fmt(Math.abs(s.hbArm),1)+" in", s.hbArm==null?"":(s.hbArm>=0?"arm side":"glove side")+(s.hand?` (${s.hand==="L"?"lefty":"righty"})`:""));
   add("Spin",s.spin?fmt(s.spin)+" rpm":"—", s.spin? "experimental" : "not readable on this clip");
+  const tm=s.tm||{};
+  if(tm.stride) add("Stride",fmt(tm.stride,2)+" s","foot starts to foot down");
+  if(tm.footToRelease) add("Foot down to release",fmt(tm.footToRelease,2)+" s","");
   return wrap; }
 
 /* ---------- laptop import */
